@@ -161,7 +161,7 @@ try:
 except Exception:
     pass
 
-VERSION = "1.9.7"
+VERSION = "1.9.8"
 UPSTREAM_VERSION = "3.53"
 UPSTREAM_COMMIT = "35ea8e35a4982c796f002102555d60be2bedac9a"
 APP_ID = "wx907c65e5e107ddcf"                     # WorkBuddy 小程序 AppID
@@ -600,6 +600,54 @@ class Reply:
         return SafeError(f"{stage}失败（HTTP {self.status}，业务码 {code}）")
 
 
+def yyb_result_code(data):
+    """兼容 result 对象、字符串及 data.code；仅接受明确的 code 字段或结果值。"""
+    result = data.get("result", data)
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except ValueError:
+            pass
+    code = result.get("code") if isinstance(result, dict) else result
+    if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,256}", code):
+        return None
+    if code.lower() in {"undefined", "invalid", "none", "null"}:
+        return None
+    return code
+
+
+def yyb_code_error(route, reply):
+    """只显示固定提示和数值诊断，服务端原文可能包含令牌或个人信息。"""
+    endpoint = route if route in {"/wxapp/getCode", "/wxapp/getPhoneNumber"} else "/wxapp/*"
+    business_code = reply.code if type(reply.code) is int else "未知"
+    prefix = f"YYB {endpoint} 失败（HTTP {reply.status}，业务码 {business_code}）"
+    if reply.status == 401:
+        detail = "协议令牌校验失败，请检查 YYB_API_KEY 或 YYB_PROTOCOL_TOKEN"
+    elif reply.status == 403:
+        detail = "YYB 拒绝此请求，请核对服务端 AppID 禁用策略和账号权限"
+    elif reply.status == 429:
+        detail = "YYB 限流或熔断，请按服务端冷却时间等待后再试"
+    elif reply.ok:
+        detail = "响应未提供有效 code，请核对 YYB 版本及 data.result/code 结构"
+    elif "no code" in reply.message.lower():
+        detail = "微信上游未返回 code，请核对小程序 AppID 和授权状态"
+    else:
+        detail = "请查看 YYB 同一时间的服务端诊断日志"
+    diagnostics = []
+    errors = reply.data.get("upstream_errors")
+    if isinstance(errors, list):
+        for item in errors[:4]:
+            if not isinstance(item, dict) or type(item.get("upstream_code")) is not int:
+                continue
+            stage = item.get("stage")
+            if stage not in {"jslogin_business", "jslogin_result", "wx_login_transfer",
+                             "shortlink_application", "shortlink_transport"}:
+                stage = "upstream"
+            diagnostics.append(f"{stage}={item['upstream_code']}")
+    suffix = "；上游诊断 " + ", ".join(diagnostics) if diagnostics else ""
+    return SafeError(prefix + "：" + detail + suffix)
+
+
 class Client:
     def __init__(self, account, state, session=None):
         self.account = account
@@ -648,12 +696,11 @@ class Client:
             if urlsplit(self.account.server).scheme == "https":
                 verify = True
         reply = self.request("POST", self.account.server + route, payload, headers, verify=verify)
-        if reply.status == 401:
-            raise SafeError("YYB 协议鉴权失败（HTTP 401），请检查 YYB_API_KEY 或 YYB_PROTOCOL_TOKEN")
-        result = reply.data.get("result", {})
-        code = result.get("code") if isinstance(result, dict) else None
-        if not reply.ok or not isinstance(code, str) or len(code) < 8:
-            raise reply.error("YYB授权")
+        if not reply.ok:
+            raise yyb_code_error(route, reply)
+        code = yyb_result_code(reply.data)
+        if not code:
+            raise yyb_code_error(route, reply)
         return code
 
     def accept_tokens(self, data):
