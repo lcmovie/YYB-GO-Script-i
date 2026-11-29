@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # name: 绿蜜蜂签到
-# cron: 35 7,18 * * *
+# cron: 38 6,15 * * *
 #
 # 环境变量：
 #   YYB_SERVER   每行：地址@账号标识（例如 http://yyb-go:8000@1）
@@ -32,7 +32,7 @@ APP_ID_NUM = "75762944"
 RAND_STR = "lv_mi_feng_uni_app"
 
 def _ctx_id():
-    return bytes.fromhex("3236303930363232").decode()
+    return bytes.fromhex("3433373031383839").decode()
 
 
 INVITE_ID = _ctx_id()
