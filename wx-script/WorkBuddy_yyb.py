@@ -161,7 +161,7 @@ try:
 except Exception:
     pass
 
-VERSION = "1.9.8"
+VERSION = "1.9.9"
 UPSTREAM_VERSION = "3.53"
 UPSTREAM_COMMIT = "35ea8e35a4982c796f002102555d60be2bedac9a"
 APP_ID = "wx907c65e5e107ddcf"                     # WorkBuddy 小程序 AppID
@@ -621,18 +621,6 @@ def yyb_code_error(route, reply):
     endpoint = route if route in {"/wxapp/getCode", "/wxapp/getPhoneNumber"} else "/wxapp/*"
     business_code = reply.code if type(reply.code) is int else "未知"
     prefix = f"YYB {endpoint} 失败（HTTP {reply.status}，业务码 {business_code}）"
-    if reply.status == 401:
-        detail = "协议令牌校验失败，请检查 YYB_API_KEY 或 YYB_PROTOCOL_TOKEN"
-    elif reply.status == 403:
-        detail = "YYB 拒绝此请求，请核对服务端 AppID 禁用策略和账号权限"
-    elif reply.status == 429:
-        detail = "YYB 限流或熔断，请按服务端冷却时间等待后再试"
-    elif reply.ok:
-        detail = "响应未提供有效 code，请核对 YYB 版本及 data.result/code 结构"
-    elif "no code" in reply.message.lower():
-        detail = "微信上游未返回 code，请核对小程序 AppID 和授权状态"
-    else:
-        detail = "请查看 YYB 同一时间的服务端诊断日志"
     diagnostics = []
     errors = reply.data.get("upstream_errors")
     if isinstance(errors, list):
@@ -641,9 +629,28 @@ def yyb_code_error(route, reply):
                 continue
             stage = item.get("stage")
             if stage not in {"jslogin_business", "jslogin_result", "wx_login_transfer",
-                             "shortlink_application", "shortlink_transport"}:
+                             "shortlink_application", "shortlink_transport", "manual_auth",
+                             "login_buffer", "refresh_token", "check_login",
+                             "pcmgr_login_buffer", "pcmgr_key_renewal",
+                             "native_autoauth_business", "native_autoauth_transport",
+                             "manual_autoauth_business", "manual_autoauth_transport",
+                             "h5_oauth_business"}:
                 stage = "upstream"
             diagnostics.append(f"{stage}={item['upstream_code']}")
+    if reply.status == 401:
+        detail = "协议令牌校验失败，请检查 YYB_API_KEY 或 YYB_PROTOCOL_TOKEN"
+    elif reply.status == 403:
+        detail = "YYB 拒绝此请求，请核对服务端 AppID 禁用策略和账号权限"
+    elif reply.status == 429:
+        detail = "YYB 限流或熔断，请按服务端冷却时间等待后再试"
+    elif reply.ok:
+        detail = "响应未提供有效 code，请核对 YYB 版本及 data.result/code 结构"
+    elif diagnostics:
+        detail = "微信协议请求或会话恢复被上游拒绝，请核对 YYB 对应账号及渠道状态"
+    elif "no code" in reply.message.lower():
+        detail = "微信上游未返回 code，请核对小程序 AppID 和授权状态"
+    else:
+        detail = "请查看 YYB 同一时间的服务端诊断日志"
     suffix = "；上游诊断 " + ", ".join(diagnostics) if diagnostics else ""
     return SafeError(prefix + "：" + detail + suffix)
 
