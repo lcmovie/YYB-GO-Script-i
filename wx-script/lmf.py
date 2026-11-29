@@ -13,7 +13,7 @@
 #   2) POST /api/5e05692405c63                       微信 code 换 user-token
 #   3) GET  /api/5dca57afa379e?m=toSign              每日签到
 #
-# 作者：基于 lcmovie 回收猿脚本结构改写
+# 作者：https://github.com/yamin888
 
 import hashlib
 import os
