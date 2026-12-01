@@ -39,46 +39,45 @@ ql repo "https://github.com/lcmovie/YYB-GO-Script-i.git" "^(wx-script|idp-script
 
 | 脚本 | 文件名 |
 |---|---|
-| 飞猪签到 | `fzqd.py` |
-| 红色火箭 | `hshj.js` |
-| 哈啰出行签到 | `hl.py` |
-| 华润通签到 | `hrt.py` |
-| 嘉立创签到 | `jlc.py` |
-| 君品荟签到 | `jph.js` |
-| 微信支付提现笔笔省 | `txbbs.py` |
-| 习酒花园 | `xjhy.py` |
-| 小米社区签到 | `miqd.py` |
-| 中通快递 | `ztkd.py` |
-| 平安i动签到 | `paid.js` |
-| 长虹智慧家 | `chzhjj.py` |
-| 创维 | `cw.js` |
-| QQ音乐签到 | `qqmusic.py` |
-| 爱裹旧衣回收 | `agyh.js` |
-| 白鲸鱼旧衣服回收 | `bjy.py` |
-| 回收猿签到 | `hsy.py` |
-| 漓泉啤酒生态营地 | `lqpj.py` |
-| 拾绿旧衣回收 | `sljy.js` |
-| 太平洋蓝医保 | `tpylyb.py` |
-| 丸丫甄选 | `wyzx.js` |
-| Zippo会员 | `zippo.js` |
-| 迪卡侬 | `dkn.py` |
-| 神州车友会签到 | `szcyh.py` |
-| 中华保签到 | `zhb.py` |
-| 中国移动10086+签到 | `yd10086.py` |
-| 南方航空签到 | `nfhk.py` |
-| 哈啰出行 | `hlcx.py` |
-| WorkBuddy签到 | `WorkBuddy_yyb.py` |
-| elm_Cookie同步 | `elm_cookie.py` |
-| 勇闯天涯签到 | `ycty.py` |
-| 众安健康签到 | `zajk.py` |
-| JD Cookie同步 | `jd_cookie.py` |
-| 移动云盘（code版） | `ydyp_code.py` |
-| 顺丰速运自动任务 | `sfsy.py` |
-| 影视飓风 | `YSJF.js` |
-| 铛铛一下 | `DDYX.py` |
-| 海信爱家 | `hxaj.js` |
-| 囤囤熊 | `ttx.py` |
-| 元享签到换好礼 | `yxqd.py` |
+| 飞猪签到 | [`fzqd.py`](wx-script/fzqd.py) |
+| 红色火箭 | [`hshj.js`](wx-script/hshj.js) |
+| 华润通签到 | [`hrt.py`](wx-script/hrt.py) |
+| 嘉立创签到 | [`jlc.py`](wx-script/jlc.py) |
+| 君品荟签到 | [`jph.js`](wx-script/jph.js) |
+| 微信支付提现笔笔省 | [`txbbs.py`](wx-script/txbbs.py) |
+| 习酒花园 | [`xjhy.py`](wx-script/xjhy.py) |
+| 小米社区签到 | [`miqd.py`](wx-script/miqd.py) |
+| 中通快递 | [`ztkd.py`](wx-script/ztkd.py) |
+| 平安i动签到 | [`paid.js`](wx-script/paid.js) |
+| 长虹智慧家 | [`chzhjj.py`](wx-script/chzhjj.py) |
+| 创维 | [`cw.js`](wx-script/cw.js) |
+| QQ音乐签到 | [`qqmusic.py`](wx-script/qqmusic.py) |
+| 爱裹旧衣回收 | [`agyh.js`](wx-script/agyh.js) |
+| 白鲸鱼旧衣服回收 | [`bjy.py`](wx-script/bjy.py) |
+| 回收猿签到 | [`hsy.py`](wx-script/hsy.py) |
+| 漓泉啤酒生态营地 | [`lqpj.py`](wx-script/lqpj.py) |
+| 太平洋蓝医保 | [`tpylyb.py`](wx-script/tpylyb.py) |
+| 丸丫甄选 | [`wyzx.js`](wx-script/wyzx.js) |
+| Zippo会员 | [`zippo.js`](wx-script/zippo.js) |
+| 神州车友会签到 | [`szcyh.py`](wx-script/szcyh.py) |
+| 中华保签到 | [`zhb.py`](wx-script/zhb.py) |
+| 中国移动10086+签到 | [`yd10086.py`](wx-script/yd10086.py) |
+| 南方航空签到 | [`nfhk.py`](wx-script/nfhk.py) |
+| 哈啰出行 | [`hlcx.py`](wx-script/hlcx.py) |
+| WorkBuddy签到 | [`WorkBuddy_yyb.py`](wx-script/WorkBuddy_yyb.py) |
+| elm_Cookie同步 | [`elm_cookie.py`](wx-script/elm_cookie.py) |
+| 勇闯天涯签到 | [`ycty.py`](wx-script/ycty.py) |
+| 众安健康签到 | [`zajk.py`](wx-script/zajk.py) |
+| JD Cookie同步 | [`jd_cookie.py`](wx-script/jd_cookie.py) |
+| 移动云盘（code版） | [`ydyp_code.py`](wx-script/ydyp_code.py) |
+| 顺丰速运自动任务 | [`sfsy.py`](wx-script/sfsy.py) |
+| 影视飓风 | [`YSJF.js`](wx-script/YSJF.js) |
+| 铛铛一下 | [`DDYX.py`](wx-script/DDYX.py) |
+| 海信爱家 | [`hxaj.js`](wx-script/hxaj.js) |
+| 囤囤熊 | [`ttx.py`](wx-script/ttx.py) |
+| 元享签到换好礼 | [`yxqd.py`](wx-script/yxqd.py) |
+| 交个朋友签到 | [`jgpy.js`](wx-script/jgpy.js) |
+| 绿蜜蜂签到 | [`lmf.py`](wx-script/lmf.py) |
 
 ## 独立脚本
 
@@ -86,14 +85,13 @@ ql repo "https://github.com/lcmovie/YYB-GO-Script-i.git" "^(wx-script|idp-script
 
 | 脚本 | 文件名 |
 |---|---|
-| 福利吧签到 | `fulibasign.js` |
-| 联通 | `lt.py` |
-| 联通乘风破浪2026 | `lt_cmf2026.py` |
-| 网易云音乐签到脚本 | `netease_full.js` |
-| 微软积分 | `microsoft_rewards.js` |
-| 雨云自动签到 | `Rainyun.py` |
-| 电信光耀网龄12月 | `dxgy12.py` |
-| 电信AI奇遇 | `dxai.py` |
+| 福利吧签到 | [`fulibasign.js`](idp-script/fulibasign.js) |
+| 联通 | [`lt.py`](idp-script/lt.py) |
+| 网易云音乐签到脚本 | [`netease_full.js`](idp-script/netease_full.js) |
+| 微软积分 | [`microsoft_rewards.js`](idp-script/microsoft_rewards.js) |
+| 雨云自动签到 | [`Rainyun.py`](idp-script/Rainyun.py) |
+| 电信光耀网龄12月 | [`dxgy12.py`](idp-script/dxgy12.py) |
+| 电信AI奇遇 | [`dxai.py`](idp-script/dxai.py) |
 
 各脚本所需环境变量、依赖和定时规则请查看对应文件头部说明。
 
