@@ -2336,7 +2336,7 @@ TELECOM_CLIENT_TYPES = {}
 
 
 def read_telecom_accounts():
-    """Read accounts from the same TELEFEN_AUTH format as dxgy.py."""
+    """Read accounts from the same TELEFEN_AUTH format as dxgy12.py."""
     result = {}
     TELECOM_ANDROID_IDS.clear()
     TELECOM_CLIENT_TYPES.clear()
