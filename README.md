@@ -78,6 +78,7 @@ ql repo "https://github.com/lcmovie/YYB-GO-Script-i.git" "^(wx-script|idp-script
 | 铛铛一下 | `DDYX.py` |
 | 海信爱家 | `hxaj.js` |
 | 囤囤熊 | `ttx.py` |
+| 元享签到换好礼 | `yxqd.py` |
 
 ## 独立脚本
 
