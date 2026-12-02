@@ -1,6 +1,6 @@
 // name:红色火箭
 // cron: 26 10,13 * * *
-// 红色火箭（华泰基金指慧家） 2026.11.24 单文件版
+// 红色火箭（华泰基金指慧家） 2026.12.02 单文件版
 //
 // 使用：复制本文件到青龙，添加定时任务 task 实际目录/hshj.js。
 // 必填 YYB_SERVER：你自己的已授权 YYB 地址@账号ref，多账号换行；例如 http://127.0.0.1:8000@1
@@ -1271,6 +1271,22 @@ async function getTotalPoint(token, openId, userId) {
 }
 
 // 查询ROE并提交口令
+// 从十进制数字文本舍入，避免 2.885 等临界值受二进制浮点误差影响。
+function formatRoeAnswer(value) {
+    const match = String(value).trim().match(/^([+-]?)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i);
+    if (!match || !(match[2] || match[3]) || !Number.isFinite(Number(value))) throw Error('ROE 数值无效');
+    const integer = match[2] || '0', fraction = match[3] || '';
+    const exponent = Number(match[4] || 0);
+    if (!Number.isSafeInteger(exponent) || Math.abs(exponent) > 400) throw Error('ROE 指数超出范围');
+    const digits = integer + fraction;
+    const cut = integer.length + exponent + 2;
+    let cents = cut > 0 ? BigInt(digits.slice(0, cut).padEnd(cut, '0')) : 0n;
+    if (cut >= 0 && Number(digits[cut] || '0') >= 5) cents++;
+    const rounded = cents.toString().padStart(3, '0');
+    const sign = match[1] === '-' && cents !== 0n ? '-' : '';
+    return sign + rounded.slice(0, -2) + '.' + rounded.slice(-2) + '%';
+}
+
 async function doRoeReward(session, wxid, cache, cacheKey, activityEntry = null) {
     const token = session.token;
     const openId = session.openId;
@@ -1340,7 +1356,7 @@ async function doRoeReward(session, wxid, cache, cacheKey, activityEntry = null)
     }
     const roeValue = Number(roeResp.data.roe.value);
     if (!Number.isFinite(roeValue)) return { success: false };
-    const roeAnswer = roeValue.toFixed(2) + '%';
+    const roeAnswer = formatRoeAnswer(roeResp.data.roe.value);
     log('  📈 ROE: ' + roeValue + ' -> 口令: ' + roeAnswer);
 
     // 注意：活动详情里有两个 ID：
