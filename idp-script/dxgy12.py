@@ -2,17 +2,20 @@
 # cron: 0 58 9,13 * * *
 # name: 电信光耀网龄12月
 """
-电信光耀网龄12月 v2026.12.01.2（2026.12.1-31）：签到、10/14点领取1积分好物资格、通知。
+电信光耀网龄12月 v2026.12.03.1（2026.12.1-31）：签到、10/14点领取1积分好物资格、通知。
 活动网址：https://apps.telefen.com/nstars/iage?promoid=63db914eb803c94c&channel=SWX
 环境变量：
 必填 TELEFEN_AUTH：备注#手机号#服务密码#clientType#androidId
 获取地址：https://dx.lcmovie.qzz.io/
 依赖：requests、pycryptodome、certifi。通知复用青龙 notify.py。
 默认真实签到；仅09:58~10:00、13:58~14:00进入定点抢券。
+开场前核对领取资格，开场时查实时库存，确认可领后才提交。
 按账号复测签到：python3 dxgy12.py --sign-only --account 账号备注
 签到至12月30日。首签100积分商城优惠券，累计7天可获2元话费券，15年及以上网龄可获4元。
 12月独立保存进度，只复用11月的认证缓存。随心领每个账号整月只可领取一款。
 默认保存签到响应及异常的脱敏诊断记录至状态目录/diagnostics；TELEFEN_DIAGNOSTICS=0可关闭。
+可选 TELEFEN_SIGN_TOKEN：活动入口Token，仅在本地环境变量配置，不在源码保存。
+签到前自动读取真实设备标识并发送点击签到埋点；缺少标识时停止提交。
 领取好物资格后，到活动页「我的优惠券」选商品，支付1积分并填写收货地址。
 """
 from __future__ import annotations
@@ -36,7 +39,7 @@ import statistics
 import sys
 import threading
 import time
-from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
 import xml.etree.ElementTree as ET
 
 import requests
@@ -61,6 +64,38 @@ STATE_DIRECTORY = ".telefen_iage_202612"
 PATTERN = re.compile(r"(?P<remark>[^#\r\n]+)#(?P<phone>1[3-9]\d{9})#(?P<password>[^#\r\n]+)#(?P<client_type>#[^#\r\n]+#[^#\r\n]+#[^#\r\n]+#)#(?P<encoded_id>[^#\r\n]+)")
 RECORD_PATTERN = re.compile(PATTERN.pattern.replace(r"(?P<encoded_id>[^#\r\n]+)", r"(?P<encoded_id>[2-9:;c-h]{16})"))
 DES_KEY = b"1234567`90koiuyhgtfrdews"
+
+
+# 签到使用活动对应的客户端、真实设备标识与点击埋点。
+SIGN_UA = "CtClient;10.5.2;iOS;13.2;iPhone 8;NDk4NTE2!#!MTczNDQ="
+SIGN_CHANNEL = "HGOKHD"
+SIGN_PROMO = "7166b5059c0ad2ae"
+SIGN_TOKEN = os.environ.get("TELEFEN_SIGN_TOKEN", "").strip()
+SIGN_REFERER = BASE + "/nstars/iage?" + urlencode({"channel": SIGN_CHANNEL, "promoid": SIGN_PROMO, **({"Token": SIGN_TOKEN} if SIGN_TOKEN else {})})
+
+
+def build_sign_pixel(user, now):
+    uid = str(user.get("defaultDeviceNo") or "").strip()
+    if not uid:
+        raise TaskError("用户信息缺少真实defaultDeviceNo，未提交签到")
+    cust = next((str(user[k]) for k in ("custId", "cust_id", "custNo", "userCode", "custid") if user.get(k)), "")
+    cvar = {"105": ["user.deviceType", str(user.get("loginType") or "7")], "109": ["user.ssoType", "[sso免登]"]}
+    if cust:
+        cvar["106"] = ["user.custId", cust]
+    fields = {
+        "e_c": "2612网龄回馈礼专区", "e_a": "点击签到", "e_n": "", "e_v": cust,
+        "action_name": "光耀网龄 时光礼赞", "idsite": "1", "rec": "1", "r": str(secrets.randbelow(1000000)),
+        "h": str(now.hour), "m": str(now.minute), "s": str(now.second),
+        "url": BASE + "/nstars/iage?" + urlencode({"channel": SIGN_CHANNEL, "promoid": SIGN_PROMO}),
+        "urlref": BASE + "/nstars/?" + urlencode({"activeId": "51381", "channel": SIGN_CHANNEL, "promoid": "3250fe457f9875de", **({"Token": SIGN_TOKEN} if SIGN_TOKEN else {})}),
+        "uid": uid, "_id": secrets.token_hex(16), "_idts": str(int(now.timestamp())),
+        "_idvc": "1", "_idn": "0", "_refts": "0", "_viewts": str(int(now.timestamp())),
+        "_isn": "0", "_vts": "0", "_gtkid": "3250fe457f9875de", "_tkid": SIGN_PROMO,
+        "sid": secrets.token_hex(16), "cookie": "1", "res": "380x738",
+        "cvar": json.dumps({"201": ["page.channelCode", SIGN_CHANNEL]}, ensure_ascii=False, separators=(",", ":")),
+        "_cvar": json.dumps(cvar, ensure_ascii=False, separators=(",", ":")), "gt_ms": "179", "pv_id": "A6hpl4",
+    }
+    return BASE + "/weblogtrackfront/1.gif?" + urlencode(fields, quote_via=quote, safe="/")
 
 
 class TaskError(Exception):
@@ -470,12 +505,15 @@ class Client:
         except Exception:
             self.logger.log(f"[{self.account.label}] 脱敏诊断保存失败，原任务流程继续")
 
-    def call(self, method, path, params=None, payload=None):
+    def call(self, method, path, params=None, payload=None, *, timeout=None, headers=None):
         if not path.startswith("/nstars/") or "?" in path:
             raise TaskError("业务路径异常")
         self.session.headers["appCode"] = self.channel
         try:
-            response = self.request(method, BASE + path, params=params, json=payload)
+            options = {"timeout": timeout} if timeout is not None else {}
+            if headers is not None:
+                options["headers"] = headers
+            response = self.request(method, BASE + path, params=params, json=payload, **options)
             if response.status_code != 200:
                 raise TaskError(f"业务接口HTTP {response.status_code}")
             data = response.json()
@@ -490,6 +528,23 @@ class Client:
             safe = code if re.fullmatch(r"[A-Za-z0-9_-]{1,16}", code) else "未知"
             raise BusinessError(safe, self.logger.clean(data.get("errMsg", "")))
         return data.get("data")
+
+    def sign_headers(self):
+        return {"User-Agent": SIGN_UA, "Accept": "application/json, text/plain, */*",
+                "Content-Type": "application/json;charset=UTF-8", "Origin": BASE,
+                "Referer": SIGN_REFERER, "appCode": SIGN_CHANNEL}
+
+    def prepare_sign_in(self):
+        data = self.call("GET", "/nstars/api/account/userinfoN", headers=self.sign_headers())
+        user = data.get("userInfo") if isinstance(data, dict) else None
+        if not isinstance(user, dict):
+            raise TaskError("签到用户信息结构异常，未提交签到")
+        if user.get("loginName") and not masked_match(user["loginName"], self.account.phone):
+            raise AuthenticationError("签到会话号码不匹配，未提交签到")
+        response = self.request("GET", build_sign_pixel(user, self.clock.now()), headers=self.sign_headers())
+        if response.status_code != 200:
+            raise TaskError(f"签到埋点HTTP {response.status_code}，未提交签到")
+        self.logger.log(f"[{self.account.label}] 已用该账号真实设备标识完成点击签到埋点")
 
     def validate(self):
         data = self.call("GET", "/nstars/api/account/userinfo", params={"noload": "true"})
@@ -607,6 +662,7 @@ class Context:
     coupon: str = ""
     tier: str = ""
     summary: str = "进度未知"
+    rush_detail: str = ""
     ready: bool = False
 
     def save(self):
@@ -629,7 +685,7 @@ def sign_reward_status(ctx):
 
 
 def read_sign_status(ctx):
-    data = ctx.client.call("POST", "/nstars/api/active/getSignIn", payload={"appId": SIGN_ID})
+    data = ctx.client.call("POST", "/nstars/api/active/getSignIn", payload={"appId": SIGN_ID}, headers=ctx.client.sign_headers())
     if not isinstance(data, dict):
         raise TaskError("签到查询字段异常")
     count = number(data.get("totalCount"))
@@ -685,25 +741,18 @@ def sign_progress(ctx):
         ctx.save()
         ctx.log(ctx.summary)
         return
+    client.prepare_sign_in()
     state["sign_pending_day"] = day
     ctx.save()
     submitted = None
-    busy = None
+    rejection = None
+    response_unknown = False
     try:
-        submitted = client.call("POST", "/nstars/api/active/signInN", payload={"activeIdWeb": SIGN_ID, "commoditys": SIGN_ID, "appCode": client.channel})
+        submitted = client.call("POST", "/nstars/api/active/signInN", payload={"activeIdWeb": SIGN_ID, "commoditys": SIGN_ID, "appCode": SIGN_CHANNEL}, headers=client.sign_headers())
     except BusinessError as error:
-        if error.code == "0010" or "火爆" in error.message:
-            busy = error
-        else:
-            state["sign_pending_day"] = ""
-            ctx.save()
-            ctx.summary = f"签到{count}/7，签到未成功：{error.code} {error.message}"
-            ctx.log(ctx.summary)
-            return
+        rejection = error
     except (TaskError, requests.RequestException):
-        ctx.summary = f"签到{count}/7，提交结果待核验；本日不重复签到"
-        ctx.log(ctx.summary)
-        return
+        response_unknown = True
     has_order = isinstance(submitted, dict) and bool(submitted.get("outOrderId"))
     if has_order:
         state["sign_reward_order_seen"] = True
@@ -717,18 +766,23 @@ def sign_progress(ctx):
         if verified_count == 7:
             state["sign_complete"] = True
             ctx.summary = "签到7/7，7日全部完成；" + sign_reward_status(ctx)
-        elif busy:
-            ctx.summary = f"提交返回{busy.code}，回查确认今天已签，累计{verified_count}/7"
+        elif rejection:
+            ctx.summary = f"提交返回{rejection.code}，回查确认今天已签，累计{verified_count}/7"
+        elif response_unknown:
+            ctx.summary = f"提交响应异常，回查确认今天已签，累计{verified_count}/7"
         else:
             ctx.summary = f"签到成功，累计{verified_count}/7"
             if verified_count == 1:
                 ctx.summary += "；首签100积分商城优惠券已返回订单，请查我的优惠券" if has_order else "；请到我的优惠券核对首签奖励"
-    elif busy and not verified_today and verified_count == count:
+    elif rejection and not verified_today and verified_count == count:
         state["sign_pending_day"] = ""
-        ctx.summary = (f"签到{count}/7，返回{busy.code}，回查确认今天未签；"
-                       "请在中国电信App打开「光耀网龄 时光礼赞」，点「立即签到」补签")
+        ctx.summary = f"签到{count}/7，返回{rejection.code}，回查确认今天未签"
+        if rejection.code == "0010" or "火爆" in rejection.message:
+            ctx.summary += "；请在中国电信App打开「光耀网龄 时光礼赞」，点「立即签到」补签"
+        elif rejection.message:
+            ctx.summary += f"；{rejection.message}"
     else:
-        detail = f"返回{busy.code}，" if busy else ""
+        detail = f"返回{rejection.code}，" if rejection else ""
         ctx.summary = f"签到{count}/7，{detail}提交结果待核验；本日不重复提交，请在App查看今日签到状态"
     ctx.save()
     ctx.log(ctx.summary)
@@ -771,7 +825,26 @@ def mark_claimed(ctx, snapshot=None):
     ctx.log(f"已确认获得{ctx.tier}实物资格券，本月停止抢券。请到活动页「我的优惠券」选商品，支付1积分并填写收货地址。")
 
 
-def prepare_rush(ctx):
+def inventory_status(ctx, *, timeout=None):
+    limits = ctx.client.call(
+        "POST", "/nstars/api/activesxl/limitcoupon",
+        payload={"appCode": ctx.client.channel, "activityId": ACTIVITY, "noload": True},
+        timeout=timeout,
+    )
+    if not isinstance(limits, list):
+        raise TaskError("库存接口未返回列表")
+    target = [
+        row.get("status") for row in limits
+        if isinstance(row, dict) and str(row.get("spId") or row.get("couponId") or row.get("commodityId")) == ctx.coupon
+    ]
+    if len(target) != 1:
+        raise TaskError(f"库存列表有{len(limits)}项，目标券匹配到{len(target)}项")
+    if str(target[0]) not in ("0", "1", "2"):
+        raise TaskError("目标券库存状态异常")
+    return int(target[0])
+
+
+def prepare_rush(ctx, *, timed=False):
     if ctx.state.get("rush_status") == "claimed":
         ctx.coupon, ctx.tier = ctx.state.get("coupon", ""), ctx.state.get("tier", "实物")
         ctx.log(f"本周期已获{ctx.tier}资格，持续停抢；签到独立处理")
@@ -799,21 +872,34 @@ def prepare_rush(ctx):
     if not isinstance(light, dict) or number(light.get("receiveCount"), 0) < 1:
         ctx.log("本月随心领资格/次数尚未就绪，请本人到活动页核对，本场不抢")
         return False
-    limits = ctx.client.call("POST", "/nstars/api/activesxl/limitcoupon", payload={"appCode": ctx.client.channel,
-        "activityId": ACTIVITY, "noload": True})
-    limit = next((r for r in limits if isinstance(r, dict) and str(r.get("spId")) == ctx.coupon), None) if isinstance(limits, list) else None
-    if limit is None or number(limit.get("status")) is None:
-        raise TaskError("12月资格券库存查询缺项，暂停该账户抢券")
-    if number(limit["status"]) != 0:
-        ctx.log("当前资格券库存不足，本月后续场次仍会检查")
     if ctx.state.get("rush_pending"):
         ctx.log("上次领取结果待核验，资产尚未确认；不重复抢，请本人核对后再解除待核验状态")
         return False
-    if ctx.query_only:
-        ctx.log(f"{ctx.tier}资格未领取（仅查询）")
+    if not timed or ctx.query_only:
+        stock = "可领取" if inventory_status(ctx) == 0 else "无可领库存"
+        ctx.log(f"{ctx.tier}资格未领取，当前{stock}（仅查询）")
         return False
-    ctx.log(f"准备{ctx.tier}资格券；不会选择/支付具体实物")
+    ctx.log(f"{ctx.tier}领取资格已核对，等开场时查实时库存")
     return True
+
+
+def check_opening_inventory(ctx, target, expires):
+    issue = "开场库存尚未核验"
+    for delay in (0, 1, 3):
+        ctx.clock.wait_until(target + timedelta(seconds=delay))
+        if ctx.clock.now() > expires:
+            break
+        try:
+            status = inventory_status(ctx, timeout=(2, 3))
+        except (TaskError, requests.RequestException) as error:
+            issue = f"库存核验失败（{error if isinstance(error, TaskError) else '网络异常'}）"
+            continue
+        if status == 0 and ctx.clock.now() <= expires:
+            return True
+        issue = "库存核验超过本场时限" if status == 0 else "开场无可领库存"
+    ctx.rush_detail = f"{issue}，本场未提交"
+    ctx.log(ctx.rush_detail)
+    return False
 
 
 def rush(ctx, gate, target, cancelled=None):
@@ -828,9 +914,15 @@ def rush(ctx, gate, target, cancelled=None):
     if ctx.state.get("last_attempt_slot") == slot:
         ctx.log("本场已尝试，重复任务不再次提交")
         return
+    expires = target + timedelta(seconds=15)
+    if not target <= ctx.clock.now() <= expires:
+        ctx.rush_detail = "当前不在本场领取窗口，未提交"
+        ctx.log(ctx.rush_detail)
+        return
+    if not check_opening_inventory(ctx, target, expires):
+        return
     ctx.state["last_attempt_slot"] = slot
     ctx.save()
-    expires = target + timedelta(seconds=15)
     for attempt in range(3):
         if ctx.clock.now() > expires:
             break
@@ -845,6 +937,7 @@ def rush(ctx, gate, target, cancelled=None):
             ctx.save()
             ctx.log(f"领取未成功：{error.code} {error.message}")
             if error.code == "1020" or any(w in error.message for w in ("抢光", "库存不足", "已领完")):
+                ctx.rush_detail = "提交时本场库存已结束"
                 ctx.log("本场库存已结束；下一场仍会检查，不永久停抢")
                 return
             if any(w in error.message for w in ("已领取", "领取过", "已参与", "已经购买")):
@@ -905,9 +998,10 @@ def prepare(account, store, clock, logger, deadline, query_only, sign_only=False
         if sign_only:
             return ctx
         try:
-            ctx.ready = prepare_rush(ctx)
+            ctx.ready = prepare_rush(ctx, timed=deadline is not None)
         except (TaskError, requests.RequestException) as error:
-            ctx.log(f"抢券准备失败：{error if isinstance(error, TaskError) else '网络异常'}")
+            ctx.rush_detail = f"抢券准备失败：{error if isinstance(error, TaskError) else '网络异常'}"
+            ctx.log(ctx.rush_detail)
         return ctx
     except Exception as error:
         message = str(error) if isinstance(error, TaskError) else "请求/协议异常（" + type(error).__name__ + "），未继续该账户任务"
@@ -1042,8 +1136,15 @@ def main(argv=None, auth_text=None, state_dir=None, clock=None):
             if args.sign_only:
                 logger.log(f"[{ctx.account.label}] {ctx.summary}")
                 continue
-            status = ctx.state.get("rush_status", "未领")
-            tail = "已领实物资格，本周期停抢；请本人兑换" if status == "claimed" else "本周期已用权益资格" if status == "cycle_used" else "领取结果待核验，暂停重抢" if ctx.state.get("rush_pending") else "实物资格未领"
+            status = ctx.state.get("rush_status")
+            if status == "claimed":
+                tail = "已领实物资格，本周期停抢；请本人兑换"
+            elif status == "cycle_used":
+                tail = "本周期已用权益资格"
+            elif ctx.state.get("rush_pending"):
+                tail = "领取结果待核验，暂停重抢"
+            else:
+                tail = ctx.rush_detail or "实物资格未领"
             logger.log(f"[{ctx.account.label}] {ctx.summary}；{tail}")
     except Exception as error:
         logger.log(str(error) if isinstance(error, TaskError) else "脚本异常（" + type(error).__name__ + "），未继续业务")
