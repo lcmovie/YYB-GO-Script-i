@@ -82,6 +82,10 @@ ENABLE_BROWSE = os.getenv("TTX_ENABLE_BROWSE", "1") != "0"
 ENABLE_TEAM = os.getenv("TTX_ENABLE_TEAM", "1") != "0"
 BROWSE_ROUNDS = int(os.getenv("TTX_BROWSE_ROUNDS", "0") or "0")
 BROWSE_WAIT = int(os.getenv("TTX_BROWSE_WAIT", "0") or "0")
+AD_WAIT_MIN = int(os.getenv("TTX_AD_WAIT_MIN", "28") or "28")
+AD_WAIT_MAX = int(os.getenv("TTX_AD_WAIT_MAX", "38") or "38")
+ACCOUNT_GAP = int(os.getenv("TTX_ACCOUNT_GAP", "25") or "25")
+ENABLE_REG_REWARD = os.getenv("TTX_ENABLE_REG_REWARD", "0") == "1"
 LOGIN_RETRY = int(os.getenv("TTX_LOGIN_RETRY", "3") or "3")
 TIMEOUT = int(os.getenv("TTX_REQUEST_TIMEOUT", "25") or "25")
 DEBUG = os.getenv("TTX_DEBUG", "") == "1"
@@ -353,6 +357,12 @@ def watch_ad(client: Client, position: str, product_id: Optional[int] = None,
     if not request_no:
         return False, 0, "创建请求失败"
 
+    # 真实观看间隔：服务端按 create→report 的时间差判定是否看完，
+    # 间隔过短会被判「作弊」并扣回已发积分，这里按随机时长等待。
+    hold = random.uniform(max(6, AD_WAIT_MIN), max(AD_WAIT_MIN + 1, AD_WAIT_MAX))
+    dbg("广告观看等待 %.1fs" % hold)
+    time.sleep(hold)
+
     report = client.ad_report(request_no)
     if report.get("rewarded") and not report.get("pending"):
         return True, int(report.get("totalCredit") or report.get("rewardCredit") or 0), "已到账"
@@ -411,8 +421,9 @@ def do_browse(client: Client, rounds_limit: int) -> Dict[str, Any]:
     if not todo:
         stat["notes"].append("可浏览商品不足")
         return stat
+    random.shuffle(todo)
 
-    wait_seconds = BROWSE_WAIT if BROWSE_WAIT > 0 else browse_seconds + 6
+    wait_seconds = BROWSE_WAIT if BROWSE_WAIT > 0 else browse_seconds + 6 + random.randint(0, 8)
 
     for idx, item in enumerate(todo[:rounds], 1):
         pid = int(item.get("productId") or item.get("id") or 0)
@@ -437,9 +448,6 @@ def do_browse(client: Client, rounds_limit: int) -> Dict[str, Any]:
                     pass
 
         res = client.browse_reward(pid)
-        if not res.get("rewarded"):
-            time.sleep(8)
-            res = client.browse_reward(pid)
         if res.get("rewarded"):
             credit = int(res.get("credit") or 0)
             stat["browse"] += 1
@@ -510,7 +518,7 @@ def run_account(host: str, ref: str, label: str) -> Dict[str, Any]:
             result["sign"] = f"失败：{clean(exc, 120)}"
             log(f"   ⚠️ 签到失败：{clean(exc, 120)}")
         try:
-            bonus = 0 if DRY_RUN else client.claim_register_reward()
+            bonus = 0 if (DRY_RUN or not ENABLE_REG_REWARD) else client.claim_register_reward()
             if bonus:
                 log(f"   🎁 新人奖励 +{bonus}")
         except Exception:
@@ -667,6 +675,11 @@ def main() -> int:
 
     results: List[Dict[str, Any]] = []
     for idx, (host, ref, label) in enumerate(accounts, 1):
+        # 账号之间随机错开，避免多号同一秒集中触发同样的任务
+        if idx > 1 and ACCOUNT_GAP > 0:
+            gap = random.uniform(ACCOUNT_GAP, ACCOUNT_GAP * 2)
+            dbg("账号间隔 %.1fs" % gap)
+            time.sleep(gap)
         try:
             results.append(run_account(host, ref, f"{idx}（{label}）"))
         except Exception as exc:
