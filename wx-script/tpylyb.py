@@ -3,7 +3,7 @@
 # -*- coding: utf-8 -*-
 """
 name: 太平洋蓝医保（健康分 2.0）
-Date: 2026-10-28
+Date: 2026-12-01
 YYB_SERVER：YYB-Go-Enhanced 路由，每行：地址@账号标识
 YYB_API_KEY / YYB_PROTOCOL_TOKEN:       启用协议鉴权时配置，二选一
 账号自动从 yyb_go 拉取全部存活账号
@@ -42,7 +42,7 @@ YYB_API_KEY / YYB_PROTOCOL_TOKEN:       启用协议鉴权时配置，二选一
     TPYLYB_REPORT_MAX        每账号每月最多提交体检报告次数（默认 3，服务端上限 5）
     TPYLYB_AUTO_ASSETS=0     关闭「素材缺失时自动初始化」（默认开启）
     TPYLYB_REPORT_MONTHS     用满整月配额时自动轮空（默认不轮空，按月重置）
-    TPYLYB_WXVER             小程序版本号（默认 150，跟随官方发版）
+    TPYLYB_WXVER             小程序版本号（默认 156，跟随官方发版）
 
 素材自举（单文件内置，仓库不含任何图片）：
     首次运行若检测不到素材，会自动从 Wikimedia Commons 下载餐食实拍图、用 PIL 绘制
@@ -53,7 +53,17 @@ YYB_API_KEY / YYB_PROTOCOL_TOKEN:       启用协议鉴权时配置，二选一
         python3 tpylyb.py --bootstrap --meals-only     # 无 Pillow 时只下餐食图
         python3 tpylyb.py --bootstrap /path/to/dir     # 指定目录
 
-version: 3.5.0
+2026-12-01 修复要点（适配小程序 ver=156）：
+  * 防篡改头 nonce 升级为 4 段 AES("<path>_<md5>_<ts>_<uuid4>")
+  * AI 识别三餐修复：
+    1) 服务端启用感知哈希（pHash）拦截重复图（「请勿上传重复图片哦」），新增基于 Pillow 的
+       动态构图防重（镜像/微角旋转/非对称裁剪/随机餐垫留白/双盘拼图，无 Pillow 自动拉新图兜底）
+    2) 计分规则升级为「点亮三餐营养」（单餐同时识别谷薯+蔬菜+蛋白质，taskFinished=true），
+       修复旧版将单类营养 SUCCESS 误判为已完成、以及上传异常漏记 meal_tried 的问题
+    3) 自动按早/午/晚剩余有效次数（每餐 3 次）轮换槽位，优先选用曾点亮三类营养的高分餐食图
+  * 新增持续健康守护（CXSHJK）可领时自动领取，及早起打卡满 7 天连签红包待抽提醒
+
+version: 3.6.0
 """
 
 import base64
@@ -251,7 +261,7 @@ def _send_qinglong_notify(title, content):
 APP_NAME = "太平洋蓝医保"
 WX_APPID = "wx41b377f9104ee1c2"
 BASE_URL = "https://lyb-api.cpic.com.cn"
-WX_VER = os.getenv("TPYLYB_WXVER", "150")
+WX_VER = os.getenv("TPYLYB_WXVER", "156")
 REFERER = f"https://servicewechat.com/{WX_APPID}/{WX_VER}/page-frame.html"
 ENV_NAME = "lpzl_tpylyb"
 CACHE_NAME = "tpylyb"
@@ -336,7 +346,7 @@ def sign_headers(path, data):
     return {
         "ua-encrypt": "1",
         "timestamp": str(ts),
-        "nonce": _aes_encrypt("%s_%s_%s" % (path, digest, ts)),
+        "nonce": _aes_encrypt("%s_%s_%s_%s" % (path, digest, ts, uuid.uuid4())),
     }
 
 
@@ -417,14 +427,14 @@ def pick_asset(kind, seed_text):
 _ASSET_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) lyb-assets/1.0"}
 COMMONS_API = "https://commons.wikimedia.org/w/api.php"
 
-# 覆盖早/午/晚，便于按日期轮换
+# 优先检索同时含「谷薯主食 + 蔬菜 + 肉蛋鱼蛋白质」的均衡套餐/便当，满足「点亮三餐营养」计分要求
 MEAL_QUERIES = [
-    ("breakfast", "breakfast plate eggs toast"),
-    ("breakfast", "congee youtiao chinese breakfast"),
-    ("lunch", "chinese lunch rice dishes"),
-    ("lunch", "bento box lunch"),
-    ("dinner", "dinner plate meat vegetables"),
-    ("dinner", "noodles bowl soup"),
+    ("lunch", "chinese lunch rice meat green vegetables"),
+    ("lunch", "bento box rice meat broccoli vegetables"),
+    ("lunch", "cantonese lunch rice fish vegetables"),
+    ("dinner", "dinner plate rice chicken green vegetables"),
+    ("dinner", "noodles soup meat egg green vegetables"),
+    ("breakfast", "breakfast plate bread egg salad vegetables"),
 ]
 
 FONT_CANDIDATES = [
@@ -440,13 +450,15 @@ def _noop(msg):
 
 
 # ---------------------------------------------------------------- 餐食图
-def _commons_search(query, limit=4):
+def _commons_search(query, limit=4, offset=0):
     params = {
         "action": "query", "format": "json", "generator": "search",
         "gsrnamespace": 6, "gsrsearch": "filetype:bitmap " + query,
         "gsrlimit": limit, "prop": "imageinfo",
         "iiprop": "url|size|mime|extmetadata", "iiurlwidth": 1280,
     }
+    if offset > 0:
+        params["gsroffset"] = int(offset)
     r = requests.get(COMMONS_API, params=params, headers=_ASSET_UA, timeout=30)
     r.raise_for_status()
     pages = (r.json().get("query") or {}).get("pages") or {}
@@ -795,25 +807,41 @@ def _meal_stats(state_root):
     return state_root.setdefault("asset_stats", {}).setdefault("meals", {})
 
 
-def _bump_stat(stats, name, ok):
+def _bump_stat(stats, name, outcome):
+    """记录素材表现：outcome 支持 True/'balanced'（三类营养全亮）、'partial'（缺类）、False/'fail'。"""
     item = stats.setdefault(name, {})
-    key = "success" if ok else "fail"
-    item[key] = int(item.get(key, 0)) + 1
+    if outcome is True or outcome == "balanced":
+        item["balanced"] = int(item.get("balanced", 0)) + 1
+        item["success"] = int(item.get("success", 0)) + 1
+    elif outcome == "partial":
+        item["partial"] = int(item.get("partial", 0)) + 1
+    else:
+        item["fail"] = int(item.get("fail", 0)) + 1
     item["updated"] = int(time.time())
 
 
 def _rank_meals(stats, seed_text):
-    """按通过率排序：零失败优先 → 成功次数多优先 → 同档按日期哈希轮换。"""
+    """按三类营养达标率排序：曾点亮三类优先 → 午晚餐套餐名优先 → 缺类少优先 → 失败少优先。"""
     meals, _ = _scan_assets()
     pool = sorted(set(meals))
 
     def key(path):
         name = os.path.basename(path)
+        low = name.lower()
         item = stats.get(name) or {}
-        fail = int(item.get("fail", 0))
-        success = int(item.get("success", 0))
-        return (fail, -success,
-                hashlib.md5((seed_text + name).encode("utf-8")).hexdigest())
+        balanced = int(item.get("balanced", 0))
+        partial = int(item.get("partial", 0))
+        not_meal = int(item.get("not_meal", 0))
+        # 午/晚餐套餐天然比早点（吐司鸡蛋）更容易同时含蔬菜+主食+蛋白
+        slot_pref = 0 if ("lunch" in low or "dinner" in low or "extra" in low) else 1
+        return (
+            0 if balanced > 0 else 1,
+            -balanced,
+            not_meal,
+            partial,
+            slot_pref,
+            hashlib.md5((seed_text + name).encode("utf-8")).hexdigest(),
+        )
 
     return sorted(pool, key=key)
 
@@ -822,7 +850,129 @@ def _stat_text(stats, name):
     item = stats.get(name) or {}
     if not item:
         return "新图"
-    return "成功%s/失败%s" % (item.get("success", 0), item.get("fail", 0))
+    bal = int(item.get("balanced", 0))
+    part = int(item.get("partial", 0))
+    if bal or part:
+        return "达标%d/缺类%d" % (bal, part)
+    return "历史成功%s" % item.get("success", 0)
+
+
+def _has_pillow():
+    try:
+        from PIL import Image  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _prepare_unique_meal_image(primary_path, partner_path=None, aggressive=False):
+    """生成防 pHash 去重的临时餐食图，返回 (upload_path, is_temp)。无 Pillow 时回退原图。"""
+    try:
+        import tempfile
+        from PIL import Image, ImageEnhance, ImageOps
+    except ImportError:
+        return primary_path, False
+
+    rng = random.Random(f"{time.time_ns()}-{uuid.uuid4()}")
+    im1 = Image.open(primary_path).convert("RGB")
+    if rng.random() < 0.5:
+        im1 = ImageOps.mirror(im1)
+
+    if partner_path and os.path.isfile(partner_path) and partner_path != primary_path:
+        # 双盘同框餐桌拼图：大幅改变全局特征并互补谷薯/蔬菜/蛋白三类营养
+        im2 = Image.open(partner_path).convert("RGB")
+        if rng.random() < 0.5:
+            im2 = ImageOps.mirror(im2)
+        target_h = 640
+        w1 = max(240, int(im1.width * target_h / max(im1.height, 1)))
+        w2 = max(240, int(im2.width * target_h / max(im2.height, 1)))
+        im1 = im1.resize((w1, target_h), Image.LANCZOS)
+        im2 = im2.resize((w2, target_h), Image.LANCZOS)
+        gap = rng.randint(18, 42)
+        bg = (rng.randint(215, 248), rng.randint(210, 245), rng.randint(200, 240))
+        merged = Image.new("RGB", (w1 + w2 + gap, target_h), bg)
+        if rng.random() < 0.5:
+            merged.paste(im1, (0, 0))
+            merged.paste(im2, (w1 + gap, 0))
+        else:
+            merged.paste(im2, (0, 0))
+            merged.paste(im1, (w2 + gap, 0))
+        im = merged
+    else:
+        im = im1
+        if aggressive:
+            rot90 = rng.choice([90, 180, 270])
+            im = im.rotate(rot90, expand=True)
+
+    bg_color = (rng.randint(205, 250), rng.randint(200, 246), rng.randint(190, 242))
+    angle = rng.uniform(-11.0, 11.0)
+    im = im.rotate(angle, resample=Image.BICUBIC, expand=True, fillcolor=bg_color)
+
+    w, h = im.size
+    cl = int(w * rng.uniform(0.02, 0.11))
+    ct = int(h * rng.uniform(0.02, 0.11))
+    cr = int(w * (1.0 - rng.uniform(0.02, 0.11)))
+    cb = int(h * (1.0 - rng.uniform(0.02, 0.11)))
+    if cr - cl > 200 and cb - ct > 200:
+        im = im.crop((cl, ct, cr, cb))
+
+    # 非对称餐垫边框，使 32x32 DCT 低频矩阵明显偏移，彻底规避服务端感知哈希判重
+    w, h = im.size
+    pl = int(w * rng.uniform(0.03, 0.16))
+    pr = int(w * rng.uniform(0.03, 0.16))
+    pt = int(h * rng.uniform(0.03, 0.16))
+    pb = int(h * rng.uniform(0.03, 0.16))
+    mat_color = (rng.randint(185, 248), rng.randint(180, 245), rng.randint(170, 240))
+    canvas = Image.new("RGB", (w + pl + pr, h + pt + pb), mat_color)
+    canvas.paste(im, (pl, pt))
+
+    canvas = ImageEnhance.Brightness(canvas).enhance(rng.uniform(0.93, 1.08))
+    canvas = ImageEnhance.Contrast(canvas).enhance(rng.uniform(0.94, 1.08))
+    canvas = ImageEnhance.Color(canvas).enhance(rng.uniform(0.94, 1.09))
+
+    cw, ch = canvas.size
+    max_side = rng.randint(1000, 1280)
+    if max(cw, ch) > max_side:
+        scale = max_side / float(max(cw, ch))
+        canvas = canvas.resize((int(cw * scale), int(ch * scale)), Image.LANCZOS)
+
+    fd, tmp_path = tempfile.mkstemp(prefix="lyb_meal_", suffix=".jpg")
+    os.close(fd)
+    canvas.save(tmp_path, "JPEG", quality=rng.randint(82, 91))
+    return tmp_path, True
+
+
+def _fetch_extra_meals_fallback(target, count=3):
+    """无 Pillow 且原图触发重复检测时，带随机偏移从 Wikimedia 补充新餐食图。"""
+    folder = os.path.join(target, "meals")
+    os.makedirs(folder, exist_ok=True)
+    added = []
+    queries = list(MEAL_QUERIES)
+    random.shuffle(queries)
+    ts_tag = int(time.time())
+    for slot, q in queries:
+        if len(added) >= count:
+            break
+        try:
+            cands = _commons_search(q, limit=4, offset=random.randint(4, 36))
+        except Exception:
+            continue
+        for cand in cands:
+            if len(added) >= count:
+                break
+            if (cand.get("width") or 0) < 500:
+                continue
+            name = "meal_extra_%d_%02d_%s.jpg" % (ts_tag, len(added) + 1, slot)
+            path = os.path.join(folder, name)
+            try:
+                r = requests.get(cand["url"], headers=_ASSET_UA, timeout=35)
+                if r.status_code == 200 and len(r.content) >= 20000:
+                    with open(path, "wb") as fh:
+                        fh.write(r.content)
+                    added.append(path)
+            except Exception:
+                continue
+    return added
 
 
 # ==================== 账号 ====================
@@ -867,6 +1017,9 @@ class TpylybClient:
         self.token = ""
         self.score = None
         self.bean = None
+        self.gain_score = 0.0
+        self.gain_bean = 0.0
+        self.extra_notes = []
         self.session = requests.Session()
         self.headers = {
             "Host": "lyb-api.cpic.com.cn",
@@ -1279,17 +1432,32 @@ class TpylybClient:
         log(f"[{self.remark}] 健康问答：4 轮未答对，今日放弃")
         return bank_changed, False
 
+    def _check_zqdk_redpacket(self, home):
+        """检查早起打卡满 7 天连签红包是否处于待抽状态（需微信客户端商家转账领款）。"""
+        for rec in (home.get("records") or []):
+            if str(rec.get("redDayFlag")) == "1" and str(rec.get("redStatus")) == "2" and rec.get("taskStatus") == 1:
+                msg = "早起打卡已满7天，有连签现金红包待在小程序内抽取提现"
+                log(f"[{self.remark}] 🎁 {msg}")
+                self.extra_notes.append("🎁连签红包待抽")
+                break
+
     def do_zqdk(self, tasks):
         now_hour = datetime.now().hour
         target = next((t for t in tasks if t.get("taskCode") == "ZQDK"), None)
+        home = self.zqdk_home()
+        if isinstance(home, dict) and not home.get("_error"):
+            self._check_zqdk_redpacket(home)
+
         if target is None:
             log(f"[{self.remark}] 早起打卡：今日任务已消失（视为已完成）")
             return True
         if target.get("taskStatus") not in (1, None):
-            log(f"[{self.remark}] 早起打卡：{target.get('buttonText') or '已完成'}")
+            dk_days = home.get("hasDkDays") or ""
+            total_days = home.get("taskDays") or "7"
+            suffix = f"（本周连签 {dk_days}/{total_days}）" if dk_days else ""
+            log(f"[{self.remark}] 早起打卡：{target.get('buttonText') or '已完成'}{suffix}")
             return True
 
-        home = self.zqdk_home()
         today = next((r for r in (home.get("records") or []) if r.get("todayFlag") == "1"), None)
         if today and today.get("taskStatus") != 2:
             log(f"[{self.remark}] 早起打卡：今日已打卡")
@@ -1304,6 +1472,9 @@ class TpylybClient:
         if ok:
             log(f"[{self.remark}] 早起打卡成功 ✅ +{data.get('taskScoreReward') or 1}分"
                 f"/+{data.get('taskBeanReward') or 10}豆")
+            home_after = self.zqdk_home()
+            if isinstance(home_after, dict) and not home_after.get("_error"):
+                self._check_zqdk_redpacket(home_after)
             return True
         log(f"[{self.remark}] 早起打卡失败：{data}")
         return False
@@ -1316,21 +1487,45 @@ class TpylybClient:
             return "LUNCH", "午餐"
         return "DINNER", "晚餐"
 
+    def _pick_meal_slot(self, status_data, used_local):
+        """从早/午/晚中挑一个今日有效上传未满 3 次的槽位（优先当前时段）。"""
+        pref_code, _ = self._meal_type()
+        labels = {"BREAKFAST": "早餐", "LUNCH": "午餐", "DINNER": "晚餐"}
+        order = [pref_code] + [k for k in ("LUNCH", "DINNER", "BREAKFAST") if k != pref_code]
+        counts = {"BREAKFAST": 0, "LUNCH": 0, "DINNER": 0}
+        for m in (status_data.get("meals") or []):
+            mtype = m.get("mealType")
+            if mtype in counts:
+                counts[mtype] = int(m.get("validUploadCount") or 0)
+        for k, v in used_local.items():
+            counts[k] = max(counts.get(k, 0), v)
+        for code_key in order:
+            if counts.get(code_key, 0) < 3:
+                return code_key, labels[code_key], counts
+        return None, "", counts
+
     def do_meal(self, tasks, state_today, state_root):
-        """AI 三餐：按图片通过率择优，当日失败自动换图（最多 MEAL_MAX_TRY 张）。"""
+        """AI 识别三餐（ver=156）：防 pHash 动态构图 + 校验谷薯/蔬菜/蛋白三类点亮达标。"""
         if not MEAL_ENABLED:
             return
+        today = datetime.now().strftime("%Y-%m-%d")
         target = next((t for t in tasks if t.get("taskCode") == "AI_MEAL_REPORT"), None)
         if target is None:
+            state_today["meal_date"] = today
             log(f"[{self.remark}] AI 识别三餐：今日已完成")
             return
         if target.get("taskStatus") not in (1, None):
+            state_today["meal_date"] = today
             log(f"[{self.remark}] AI 识别三餐：{target.get('buttonText') or '已完成'}")
             return
 
-        today = datetime.now().strftime("%Y-%m-%d")
-        if state_today.get("meal_date") == today:
-            log(f"[{self.remark}] AI 识别三餐：本日已上传成功，跳过")
+        status_data = self.meal_status()
+        if status_data.get("taskFinished"):
+            state_today["meal_date"] = today
+            log(f"[{self.remark}] AI 识别三餐：今日已点亮三类营养达标，跳过")
+            return
+        if status_data.get("abnormalLimitReached"):
+            log(f"[{self.remark}] AI 识别三餐：今日非餐食异常上传次数已达上限，跳过")
             return
 
         stats = _meal_stats(state_root)
@@ -1339,61 +1534,150 @@ class TpylybClient:
             state_today["meal_tried"] = []
         tried = state_today.setdefault("meal_tried", [])
 
+        has_pil = _has_pillow()
         ranked = _rank_meals(stats, f"{self.identifier}-{today}")
         if not ranked:
             log(f"[{self.remark}] AI 识别三餐：未找到餐食素材（已扫描：{_asset_dirs()}），跳过")
             return
-        queue = [p for p in ranked if os.path.basename(p) not in tried][:max(MEAL_MAX_TRY, 1)]
+
+        # 有 Pillow 时每次都会生成全新构图，即使底图今日试过也可换参数或双盘拼图重试
+        untried = [p for p in ranked if os.path.basename(p) not in tried]
+        if not untried and has_pil:
+            untried = list(ranked)
+        elif not untried and not has_pil:
+            extra = _fetch_extra_meals_fallback(ASSET_DIR, count=max(MEAL_MAX_TRY, 2))
+            if extra:
+                log(f"[{self.remark}] AI 识别三餐：无 Pillow 环境自动补充新餐食图 {len(extra)} 张")
+                untried = extra
+        queue = untried[:max(MEAL_MAX_TRY, 1)]
         if not queue:
-            log(f"[{self.remark}] AI 识别三餐：今日已试 {len(tried)} 张均未通过，明日再试")
+            log(f"[{self.remark}] AI 识别三餐：今日可用素材已试完，明日再试")
             return
 
         agree = self.agreement("AI_MEAL_REPORT")
         if agree.get("needConsent") == 1:
             self.consent("AI_MEAL_REPORT", agree.get("latestVersion") or "1.0")
 
-        meal_type, label = self._meal_type()
-        for attempt, img in enumerate(queue, 1):
+        used_local = {}
+        dup_retries = 0
+        idx = 0
+        while idx < len(queue):
+            img = queue[idx]
             name = os.path.basename(img)
-            try:
-                res = self.meal_submit(img, meal_type)
-            except Exception as exc:
-                _bump_stat(stats, name, False)
-                log(f"[{self.remark}] AI 识别三餐：{name} 上传失败（{exc}），换下一张")
-                continue
+            meal_type, label, slot_counts = self._pick_meal_slot(status_data, used_local)
+            if not meal_type:
+                log(f"[{self.remark}] AI 识别三餐：今日早/午/晚餐有效上传次数已满(9次)，结束尝试")
+                return
 
+            # 第 3 次尝试若仍未集齐三类营养，启用双盘拼图互补营养
+            partner = None
+            if has_pil and idx >= 2 and len(ranked) >= 2:
+                others = [p for p in ranked if p != img]
+                partner = others[idx % len(others)]
+
+            upload_path, is_temp = _prepare_unique_meal_image(
+                img, partner_path=partner, aggressive=(dup_retries > 0)
+            )
+            try:
+                res = self.meal_submit(upload_path, meal_type)
+            except Exception as exc:
+                err_msg = str(exc)
+                if "重复图片" in err_msg and has_pil and dup_retries < 2:
+                    dup_retries += 1
+                    log(f"[{self.remark}] AI 识别三餐：{name} 触发特征去重，切换强构图重绘重试({dup_retries})")
+                    continue
+                if "重复图片" in err_msg and not has_pil and dup_retries == 0:
+                    dup_retries += 1
+                    extra = _fetch_extra_meals_fallback(ASSET_DIR, count=2)
+                    if extra:
+                        log(f"[{self.remark}] AI 识别三餐：原图重复且未装 Pillow，已在线补充 {len(extra)} 张新图重试")
+                        queue.extend(extra)
+                if name not in tried:
+                    tried.append(name)
+                    state_today["meal_tried"] = tried
+                log(f"[{self.remark}] AI 识别三餐：{name} 上传失败（{err_msg}），换下一张")
+                idx += 1
+                continue
+            finally:
+                if is_temp and os.path.exists(upload_path):
+                    try:
+                        os.remove(upload_path)
+                    except OSError:
+                        pass
+
+            dup_retries = 0
+            used_local[meal_type] = slot_counts.get(meal_type, 0) + 1
             record_id = res.get("recordId")
-            log(f"[{self.remark}] AI 识别三餐：第 {attempt}/{len(queue)} 张 {name}"
-                f"（{label}｜{_stat_text(stats, name)}）已上传，状态 {res.get('status')}")
+            mode_tag = "双盘拼图" if partner else ("动态防重" if is_temp else "原图")
+            log(f"[{self.remark}] AI 识别三餐：第 {idx + 1}/{len(queue)} 张 {name}"
+                f"（{label}·{mode_tag}｜{_stat_text(stats, name)}）已上传，状态 {res.get('status')}")
             if not record_id:
-                _bump_stat(stats, name, False)
+                if name not in tried:
+                    tried.append(name)
+                    state_today["meal_tried"] = tried
+                idx += 1
                 continue
 
             status = res.get("status")
             detail = {}
-            for _ in range(10):
+            for _ in range(12):
                 if status in ("SUCCESS", "NOT_MEAL", "FAIL", "TIMEOUT"):
                     break
-                time.sleep(5)
+                time.sleep(4)
                 detail = self.meal_result(record_id)
                 status = detail.get("status") or status
 
             if status == "SUCCESS":
-                _bump_stat(stats, name, True)
-                state_today["meal_date"] = today
-                log(f"[{self.remark}] AI 识别三餐成功 ✅ +{detail.get('taskScoreReward') or 2}分"
-                    f"/+{detail.get('taskBeanReward') or 20}豆｜第 {attempt} 张通过"
-                    f"｜{detail.get('dietAdvice') or ''}")
-                return
+                cereal_ok = bool(detail.get("cerealLit"))
+                veg_ok = bool(detail.get("vegetableLit"))
+                prot_ok = bool(detail.get("proteinLit"))
+                finished = bool(detail.get("taskFinished")) or (cereal_ok and veg_ok and prot_ok)
+                if finished:
+                    _bump_stat(stats, name, "balanced")
+                    state_today["meal_date"] = today
+                    log(f"[{self.remark}] AI 识别三餐成功 ✅ +{detail.get('taskScoreReward') or 2}分"
+                        f"/+{detail.get('taskBeanReward') or 20}豆｜三类营养全点亮"
+                        f"｜{detail.get('dietAdvice') or ''}")
+                    return
 
-            _bump_stat(stats, name, False)
-            tried.append(name)
-            state_today["meal_tried"] = tried
+                _bump_stat(stats, name, "partial")
+                if name not in tried:
+                    tried.append(name)
+                    state_today["meal_tried"] = tried
+                c_mark = "✓" if cereal_ok else "✗"
+                v_mark = "✓" if veg_ok else "✗"
+                p_mark = "✓" if prot_ok else "✗"
+                log(f"[{self.remark}] AI 识别三餐：{name} 识别为餐食但未集齐三类营养"
+                    f"[谷薯{c_mark} 蔬菜{v_mark} 蛋白{p_mark}]，换下一张冲刺达标")
+                idx += 1
+                time.sleep(random.uniform(1.0, 2.0))
+                continue
+
+            if status == "NOT_MEAL":
+                stats.setdefault(name, {})["not_meal"] = int((stats.get(name) or {}).get("not_meal", 0)) + 1
+            _bump_stat(stats, name, "fail")
+            if name not in tried:
+                tried.append(name)
+                state_today["meal_tried"] = tried
             reason = "未识别到餐食" if status == "NOT_MEAL" else f"识别未成功({status})"
             log(f"[{self.remark}] AI 识别三餐：{name} {reason}，换下一张")
+            idx += 1
             time.sleep(random.uniform(1.0, 2.0))
 
-        log(f"[{self.remark}] AI 识别三餐：本次 {len(queue)} 张均未通过，今日放弃")
+        log(f"[{self.remark}] AI 识别三餐：本次 {len(queue)} 张均未集齐三类营养，今日暂结束")
+
+    def do_cxshjk(self, all_tasks):
+        """持续健康守护（ver=156 新增可一键领取任务）。"""
+        target = next((t for t in all_tasks if t.get("taskCode") == "CXSHJK"), None)
+        if not target or target.get("taskStatus") != 1:
+            return
+        code, data = self._post("/task/cxshjk/claim-V1", {"taskCode": "CXSHJK"})
+        if code == 0 and isinstance(data, dict):
+            reward = data.get("taskScoreRewardDesc") or ""
+            log(f"[{self.remark}] 持续健康守护领取成功 ✅ {reward}")
+        else:
+            msg = data.get("msg") if isinstance(data, dict) else code
+            log(f"[{self.remark}] 持续健康守护暂不可领：{msg}")
 
     def do_report(self, tasks, state_today):
         target = next((t for t in tasks if t.get("taskCode") == "AI_HEALTH_REPORT"), None)
@@ -1495,7 +1779,7 @@ class TpylybClient:
             code_name = task.get("taskCode") or ""
             status = task.get("taskStatus")
             label = task.get("taskName") or code_name
-            if code_name in ("ZQDK", "JKWD", "AI_MEAL_REPORT", "AI_HEALTH_REPORT", "AI_SPORT"):
+            if code_name in ("ZQDK", "JKWD", "AI_MEAL_REPORT", "AI_HEALTH_REPORT", "AI_SPORT", "CXSHJK"):
                 continue
             if status not in (1, None):
                 log(f"[{self.remark}] {label}：{task.get('buttonText') or '已完成'}")
@@ -1526,15 +1810,17 @@ class TpylybClient:
         self.do_sport(tasks)
         self.do_report(tasks, state_today)
         all_tasks = self.task_list(2)
+        self.do_cxshjk(all_tasks)
+        all_tasks = self.task_list(2)
         self.task_overview(all_tasks)
         self.report_others(all_tasks)
 
         self.growth()
         self.blue_bean()
-        gain_score = float(self.score or 0) - score_before
-        gain_bean = float(self.bean or 0) - bean_before
+        self.gain_score = float(self.score or 0) - score_before
+        self.gain_bean = float(self.bean or 0) - bean_before
         log(f"[{self.remark}] 执行后：健康分 {self.score}，蓝豆 {self.bean}"
-            f"（本次 +{gain_score:g} 分 / +{gain_bean:g} 豆）")
+            f"（本次 +{self.gain_score:g} 分 / +{self.gain_bean:g} 豆）")
         return changed
 
 
@@ -1560,7 +1846,11 @@ def main():
         try:
             client = TpylybClient(acc)
             bank_dirty |= client.run(bank, state_today, state)
-            summaries.append(f"账号{i}：健康分 {client.score}，蓝豆 {client.bean}")
+            delta = ""
+            if client.gain_score or client.gain_bean:
+                delta = f"（+{client.gain_score:g}分/+{client.gain_bean:g}豆）"
+            note = ("｜" + " ".join(client.extra_notes)) if client.extra_notes else ""
+            summaries.append(f"账号{i}：健康分 {client.score}，蓝豆 {client.bean}{delta}{note}")
         except Exception as exc:
             failed += 1
             log(f"[{acc['remark']}] 执行异常: {exc}")
