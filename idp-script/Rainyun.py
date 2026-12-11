@@ -7,13 +7,16 @@
 # 多账户填写：账号1#密码1@账号2#密码2
 #
 # 新版签到固定领取 500 积分（reward=point），不参与抽奖。
-# Cap 验证由官网组件在临时 Chromium 中完成，不再调用旧 OCR 服务。
-# 依赖：requests, websocket-client；系统安装 chromium。
-# 青龙 Alpine 可安装：apk add chromium；Python 依赖安装 websocket-client。
+# 新版 Cap(format=2) 人机验证：hashwx PoW + 动态 instrumentation 探针。
+# 探针会检测 headless/CDP/UA-platform 矛盾等自动化特征 → automated_browser。
+# 解法：Xvfb 提供虚拟显示跑「有头」Chromium，指纹天然一致；本地 HTTPS+host-resolver
+#       映射 app.rainyun.com 绕过 CORS，内联 JS 调 <cap-widget>.solve() 取 cap_token。
+# 依赖：requests；系统 chromium + xvfb（Alpine: apk add chromium xvfb）。
+# 注：不再使用 websocket-client/CDP。
 
 """
 雨云(Rainyun)自动签到脚本
-依赖：requests, websocket-client；系统 Chromium
+依赖：requests；系统 Chromium + Xvfb
 """
 
 from __future__ import annotations
@@ -23,9 +26,49 @@ import sys
 import json
 import time
 import random
+import ssl
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import http.server
+import socketserver
+import urllib.parse
+import urllib.request
+import urllib.error
 from datetime import datetime
 from typing import List, Tuple, Dict
 from pathlib import Path
+
+# ---- 自愈：确保 Cap 求解所需运行环境（Alpine、仅青龙内）----
+# Cap 求解依赖：chromium + xvfb + openssl（生成自签证书）。缺失时尝试 apk 安装。
+def _ensure_deps():
+    try:
+        import shutil as _sh
+        need = []
+        for b in ("chromium", "xvfb-run", "openssl"):
+            if not _sh.which(b):
+                need.append(b)
+        if not need:
+            return
+        pkgs = []
+        if "chromium" in need:
+            pkgs.append("chromium")
+        if "xvfb-run" in need:
+            pkgs += ["xvfb", "xvfb-run"]
+        if "openssl" in need:
+            pkgs.append("openssl")
+        print(f"[deps] 缺少 {need}，尝试 apk 安装 {pkgs} ...", flush=True)
+        subprocess.run(["apk", "add", "--no-cache"] + pkgs,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+    except Exception as e:
+        print(f"[deps] 依赖自检跳过（{type(e).__name__}: {e}）", flush=True)
+
+try:
+    _ensure_deps()
+except Exception:
+    pass
 
 # Windows 终端 UTF-8 输出（避免 emoji 打印报错）
 try:
@@ -224,330 +267,211 @@ class Session:
 # 签到主流程
 # ============================================================
 
-class RainyunBrowser:
-    """通过官网正常登录、进入积分页并领取固定 500 积分。"""
+class CapSolver:
+    """新版 Cap(format=2) 人机验证求解器（容器内 Xvfb 有头 Chromium）。
 
-    PAGE_STATE = r"""(() => {
-        const visible = el => !!el && el.getClientRects().length > 0 &&
-            getComputedStyle(el).visibility !== 'hidden' && !el.closest('[aria-hidden="true"]');
-        const buttons = Array.from(document.querySelectorAll('[role=button],button,a')).filter(visible);
-        const daily = buttons.filter(e => e.innerText.includes('每日签到'))
-            .sort((a,b) => a.innerText.length - b.innerText.length)[0];
-        const dailyText = daily?.innerText.replace(/\s+/g, ' ').trim() || '';
-        const point = buttons.find(e => e.tagName === 'BUTTON' && /^500\s*积分/.test(e.innerText.trim()));
-        const host = Array.from(document.querySelectorAll('cap-widget')).find(visible);
-        const root = host?.shadowRoot;
-        const trigger = root?.querySelector('.captcha-trigger,[role=button]');
-        const box = root?.querySelector('.captcha');
-        const rect = trigger?.getBoundingClientRect();
-        const cap = host ? {status: box?.getAttribute('data-state') || 'idle',
-            label: root?.querySelector('.label.active')?.textContent?.trim() || '',
-            ready: !!trigger && !trigger.hasAttribute('disabled') && !!rect?.width && !!rect?.height,
-            x: rect ? rect.x + rect.width/2 : 0, y: rect ? rect.y + rect.height/2 : 0} : null;
-        const notice = Array.from(document.querySelectorAll('.toast-body,.toastification-content,.swal2-html-container,[role=alert]'))
-            .filter(visible).map(e => e.innerText.trim()).filter(t => /失败|错误|取消|超时|Blocked/i.test(t)).join('; ').slice(0,200);
-        const login = Array.from(document.querySelectorAll('input[type=password]')).some(visible);
-        const authenticated = !!daily || (document.body?.innerText || '').includes('欢迎你');
-        let state = 'loading';
-        if (host) state = 'cap';
-        else if (login) state = 'login';
-        else if (daily && /已完成|已签到|已领取|明日再来/.test(dailyText)) state = 'done';
-        else if (point) state = 'reward';
-        else if (daily && /去签到|领取奖励|去完成/.test(dailyText)) state = 'task';
-        else if (authenticated) state = 'authenticated';
-        return {state,path:location.pathname,daily:dailyText,cap,notice};
-    })()"""
+    原理：headless Chromium 的 UA 含 HeadlessChrome、outerWidth=0、UA 与 platform/brands
+    自相矛盾，会被 Cap 的动态 instrumentation 探针判为 automated_browser。改用 Xvfb 提供
+    虚拟显示，跑「有头」Chromium——UA/platform/brands/screen/窗口尺寸全部天然一致，
+    探针无反检测补丁也不触发本地熔断；再由服务端对 instr 载荷评分放行。
 
-    def __init__(self, sess):
-        self.sess = sess
-        self.proc = None
-        self.ws = None
-        self.profile = None
-        self.seq = 0
-        self.browser_error = ""
-        self.last_failure = ""
-        self.submit_ok = False
-        self._requests = {}
-        self._responses = []
+    为绕过 Cap 端点的 CORS（仅对 https://app.rainyun.com 放行），本地起 HTTPS 服务，
+    用 --host-resolver-rules 把 app.rainyun.com 映射到 127.0.0.1，页面 Origin 即官网同源；
+    /cap/<sitekey>/challenge|redeem 由本地服务反代到 cap.rainyun.cn（补 UA/Origin）。
+    全程不使用 CDP/远程调试，避开 navigator.webdriver 与 cdp_trap 检测。
+    """
 
-    def __enter__(self):
-        import shutil
-        import subprocess
-        import tempfile
-        import websocket
+    SITEKEY = "d70bd4ba88"
+    CAP_ENDPOINT = "https://cap.rainyun.cn"
+    ORIGIN_HOST = "app.rainyun.com"
+    UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 Edg/147.0.0.0")
 
-        chrome = next((shutil.which(n) for n in
-                       ("chromium", "chromium-browser", "google-chrome", "chrome")
-                       if shutil.which(n)), None)
-        if not chrome:
-            raise RuntimeError("新版 Cap 验证需要 Chromium，请先安装 chromium")
-        self.profile = tempfile.TemporaryDirectory(prefix="rainyun-cap-")
+    INDEX_HTML = r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<title>cap</title><script src="/widget.js"></script></head><body>
+<cap-widget id="cap" data-cap-api-endpoint="/cap/__SK__/" data-cap-lang="zh-cn"
+  data-cap-i18n-initial-state="点击验证"></cap-widget>
+<script>
+(function(){
+  function send(t){ if(t){ try{fetch('/tok?value='+encodeURIComponent(t));}catch(e){} } }
+  var w=document.getElementById('cap');
+  w.addEventListener('solve',function(e){ send(e.detail&&e.detail.token); });
+  var tries=0;
+  function kick(){
+    tries++;
+    try{ var p=w.solve(); if(p&&p.then)p.then(function(r){ if(r&&r.token)send(r.token); }).catch(function(){});}catch(e){}
+    if(tries<90&&!window.__done) setTimeout(kick,1500);
+  }
+  setTimeout(kick,1000);
+})();
+</script></body></html>"""
+
+    def __init__(self, timeout=120):
+        self.timeout = timeout
+        self._state = {"token": None, "error": None, "done": False}
+        self._workdir = tempfile.mkdtemp(prefix="capwork-")
+        self._widget = None
+        self._port = None
+
+    # ---- 资源获取 ----
+    def _fetch_widget(self):
+        p = os.path.join(self._workdir, "widget.js")
         try:
-            self.proc = subprocess.Popen([
-                chrome, "--headless=new", "--no-sandbox", "--disable-dev-shm-usage",
-                "--disable-gpu", "--no-first-run", "--no-default-browser-check",
-                "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
-                "--user-data-dir=" + self.profile.name, "--window-size=1280,960", "about:blank",
-            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            active = Path(self.profile.name) / "DevToolsActivePort"
-            deadline = time.monotonic() + 20
-            while not active.exists():
-                if self.proc.poll() is not None or time.monotonic() >= deadline:
-                    raise RuntimeError("Chromium 启动失败")
-                time.sleep(0.2)
-            port = int(active.read_text().splitlines()[0])
-            local = requests.Session()
-            local.trust_env = False
-            try:
-                pages = local.get(f"http://127.0.0.1:{port}/json/list", timeout=5).json()
-            finally:
-                local.close()
-            page = next(p for p in pages if p.get("type") == "page")
-            self.ws = websocket.create_connection(page["webSocketDebuggerUrl"], timeout=20,
-                suppress_origin=True, http_no_proxy=["localhost", "127.0.0.1"])
-            self.call("Network.enable")
-            ua = self.call("Browser.getVersion")["userAgent"].replace("HeadlessChrome/", "Chrome/")
-            self.call("Network.setUserAgentOverride", {"userAgent": ua})
-            self.sess.s.headers["User-Agent"] = ua
-            self.call("Runtime.enable")
-            cookies = [{"name": c.name, "value": c.value, "domain": c.domain or ".rainyun.com",
-                        "path": c.path or "/", "secure": c.secure} for c in self.sess.s.cookies
-                       if (c.domain or "").lstrip(".") in ("rainyun.com", "api.v2.rainyun.com", "app.rainyun.com")]
-            if cookies:
-                self.call("Network.setCookies", {"cookies": cookies})
-            return self
-        except Exception:
-            self.__exit__(None, None, None)
-            raise
+            import urllib.request
+            req = urllib.request.Request("https://unpkg.com/@cap.js/widget",
+                                         headers={"User-Agent": "Mozilla/5.0"})
+            data = urllib.request.urlopen(req, timeout=20, context=ssl._create_unverified_context()).read()
+            if len(data) > 5000:
+                open(p, "wb").write(data)
+                self._widget = data
+                return
+        except Exception as e:
+            log(f"  ⚠️ widget.js 拉取失败: {e}")
+        self._widget = None
 
-    def _event(self, message):
-        from urllib.parse import urlsplit
-        method, event = message.get("method"), message.get("params", {})
-        if method == "Network.requestWillBeSent":
-            request = event.get("request", {})
-            url = urlsplit(request.get("url", ""))
-            kind = ""
-            if url.hostname == "cap.rainyun.cn" and url.path.endswith(("/challenge", "/redeem")):
-                kind = "Cap " + url.path.rsplit("/", 1)[-1]
-            elif url.hostname == "api.v2.rainyun.com" and request.get("method") == "POST":
-                if url.path.rstrip("/") in ("/user/reward/tasks", "/user/login"):
-                    kind = "签到" if "reward" in url.path else "登录"
-            if kind:
-                self._requests[event["requestId"]] = {"kind": kind}
-        elif method == "Network.responseReceived" and event.get("requestId") in self._requests:
-            self._requests[event["requestId"]]["http"] = event.get("response", {}).get("status")
-        elif method == "Network.loadingFinished" and event.get("requestId") in self._requests:
-            self._responses.append(event["requestId"])
-        elif method == "Network.loadingFailed" and event.get("requestId") in self._requests:
-            request = self._requests.pop(event["requestId"])
-            self.last_failure = request["kind"] + "网络失败: " + str(event.get("errorText", ""))[:100]
-        elif method == "Runtime.consoleAPICalled" and event.get("type") == "error":
-            values = [str(a.get("value", "")) for a in event.get("args", [])]
-            if values and any("cap" in v.lower() for v in values):
-                self.browser_error = "Cap: " + values[-1][:160]
+    @staticmethod
+    def _gen_cert(workdir):
+        cert = os.path.join(workdir, "cert.pem")
+        key = os.path.join(workdir, "key.pem")
+        subprocess.run([
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", key, "-out", cert, "-days", "2",
+            "-subj", "/CN=" + CapSolver.ORIGIN_HOST,
+            "-addext", "subjectAltName=DNS:%s,DNS:*.rainyun.com,IP:127.0.0.1" % CapSolver.ORIGIN_HOST,
+        ], check=True, capture_output=True)
+        return cert, key
 
-    def call(self, method, params=None):
-        self.seq += 1
-        request_id = self.seq
-        self.ws.send(json.dumps({"id": request_id, "method": method, "params": params or {}}))
-        deadline = time.monotonic() + 25
-        while time.monotonic() < deadline:
-            message = json.loads(self.ws.recv())
-            self._event(message)
-            if message.get("id") == request_id:
-                if "error" in message:
-                    raise RuntimeError("浏览器命令失败: " + method)
-                return message.get("result", {})
-        raise TimeoutError("浏览器命令超时: " + method)
+    # ---- 本地服务 ----
+    def _make_handler(self):
+        state = self._state
+        widget = self._widget
 
-    def evaluate(self, expression):
-        result = self.call("Runtime.evaluate", {"expression": expression, "returnByValue": True})
-        if result.get("exceptionDetails"):
-            raise RuntimeError("官网页面操作失败")
-        return result.get("result", {}).get("value")
-
-    def _read_responses(self):
-        # 只保留错误码/错误信息，不记录请求体、Cookie 或 Cap token。
-        for request_id in self._responses[:]:
-            self._responses.remove(request_id)
-            request = self._requests.pop(request_id, None)
-            if request is None:
-                continue
-            try:
-                body = self.call("Network.getResponseBody", {"requestId": request_id})
-                text = body.get("body", "")
-                if body.get("base64Encoded"):
-                    import base64
-                    text = base64.b64decode(text).decode("utf-8")
-                result = json.loads(text)
-            except Exception:
-                if request.get("http", 0) >= 400:
-                    self.last_failure = f"{request['kind']} HTTP {request['http']}"
-                continue
-            if not isinstance(result, dict):
-                continue
-            if request["kind"] == "签到" and result.get("code") == 200:
-                self.submit_ok = True
-            elif result.get("code") not in (None, 200) or result.get("success") is False or result.get("error"):
-                msg = str(result.get("message") or result.get("error") or "请求失败")[:150]
-                self.last_failure = f"{request['kind']} HTTP {request.get('http')} code={result.get('code')}: {msg}"
-
-    def sync_cookies(self, save=True):
-        cookies = self.call("Network.getCookies", {"urls": [APP_URL, API_BASE]})["cookies"]
-        self.sess.s.cookies.clear()
-        for c in cookies:
-            self.sess.s.cookies.set(c["name"], c["value"], domain=c["domain"], path=c.get("path", "/"))
-            if c["name"] == "X-CSRF-Token":
-                self.sess.csrf_token = c["value"]
-                self.sess.s.headers["X-CSRF-Token"] = c["value"]
-        if save:
-            self.sess.save_cookies()
-
-    def _confirm_done(self):
-        self.sync_cookies(save=False)
-        result = self.sess.get("/user/reward/tasks")
-        tasks = result.get("data") if isinstance(result, dict) and result.get("code") == 200 else None
-        return isinstance(tasks, list) and any(isinstance(t, dict) and t.get("Name") == "每日签到"
-                   and str(t.get("Status")) == "2" for t in tasks)
-
-    def _open_rewards(self):
-        clicked = self.evaluate(r"""(() => {
-            const links = Array.from(document.querySelectorAll('a[href]')).filter(a => {
-                const u = new URL(a.href,location.href);
-                return u.origin === location.origin && u.pathname === '/account/reward/earn' &&
-                    (!a.target || a.target === '_self');
-            });
-            links.sort((a,b) => Number(b.getClientRects().length > 0)-Number(a.getClientRects().length > 0));
-            if (!links.length) return false;
-            links[0].click(); return true;
-        })()""")
-        if not clicked:
-            self.call("Page.navigate", {"url": APP_URL + "/account/reward/earn"})
-
-    def _click_cap(self, cap):
-        for kind in ("mousePressed", "mouseReleased"):
-            self.call("Input.dispatchMouseEvent", {"type": kind, "x": cap["x"], "y": cap["y"],
-                      "button": "left", "clickCount": 1})
-
-    def run(self, username, password, checkin=True):
-        self.call("Page.navigate", {"url": APP_URL + "/account/reward/earn"})
-        started = time.monotonic()
-        deadline = started + 180
-        login_sent = reward_sent = modal_opened = False
-        navigation_count = cap_clicks = 0
-        last_navigation = last_cap_click = claimed_at = 0
-        snapshot = {}
-        while time.monotonic() < deadline:
-            snapshot = self.evaluate(self.PAGE_STATE) or {}
-            self._read_responses()
-            state = snapshot.get("state", "loading")
-            now = time.monotonic()
-            if self.submit_ok or state == "done":
-                if checkin and self._confirm_done():
-                    self.sess.save_cookies()
-                    return True
-                if checkin:
-                    raise RuntimeError("页面显示完成，但雨云接口未确认每日签到成功")
-            if not checkin and state in ("authenticated", "task", "done", "reward"):
-                self.sync_cookies()
-                return True
-            if self.browser_error:
-                raise RuntimeError(self.browser_error)
-            if snapshot.get("notice"):
-                raise RuntimeError(snapshot["notice"])
-            if state == "cap":
-                cap = snapshot.get("cap") or {}
-                if cap.get("status") == "error":
-                    raise RuntimeError("官网 Cap 验证失败: " + cap.get("label", "未知错误"))
-                if cap.get("ready") and cap.get("status") not in ("verifying", "done") and now-last_cap_click > 10:
-                    if cap_clicks >= 2:
-                        raise RuntimeError("Cap 验证按钮点击后未进入验证阶段")
-                    self._click_cap(cap)
-                    cap_clicks += 1
-                    last_cap_click = now
-                    log("  🧩 已点击官网 Cap 验证按钮，等待验证结果")
-            elif state == "login" and not login_sent:
-                login_sent = bool(self.evaluate(r"""(() => {
-                    const credentials = LOGIN_VALUES;
-                    const user = document.querySelector('input#field,input[name=login-field]');
-                    const pass = document.querySelector('input[type=password]');
-                    const button = Array.from(document.querySelectorAll('button')).find(e =>
-                        e.getClientRects().length && !e.disabled && e.innerText.replace(/\s/g,'') === '登录');
-                    if (!user || !pass || !button) return false;
-                    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;
-                    for (const [el,value] of [[user,credentials[0]],[pass,credentials[1]]]) {
-                        setter.call(el,value); el.dispatchEvent(new Event('input',{bubbles:true}));
-                    }
-                    button.click(); return true;
-                })()""".replace("LOGIN_VALUES", json.dumps([username, password]))))
-            elif state == "authenticated" and checkin and now-last_navigation > 4:
-                if navigation_count >= 3:
-                    raise RuntimeError("登录后仍停留总览页，无法进入积分页")
-                self._open_rewards()
-                navigation_count += 1
-                last_navigation = now
-                log("  🧭 已登录，正在通过站内菜单进入积分页")
-            elif state == "task" and not modal_opened:
-                modal_opened = bool(self.evaluate(r"""(() => {
-                    const el = Array.from(document.querySelectorAll('[role=button],button,a')).find(e =>
-                        e.getClientRects().length && !e.closest('[aria-hidden="true"]') &&
-                        e.innerText.includes('每日签到') && /去签到|领取奖励|去完成/.test(e.innerText));
-                    if (!el) return false; el.click(); return true;
-                })()"""))
-            elif state == "reward" and not reward_sent:
-                reward_sent = bool(self.evaluate(r"""(() => {
-                    const el = Array.from(document.querySelectorAll('button')).find(e =>
-                        e.getClientRects().length && !e.closest('[aria-hidden="true"]') &&
-                        /^500\s*积分/.test(e.innerText.trim()) && !e.disabled);
-                    if (!el) return false; el.click(); return true;
-                })()"""))
-                if reward_sent:
-                    claimed_at = now
-                    log("  🌐 已选择固定 500 积分，等待官网验证")
-            elif reward_sent and state in ("task", "reward") and now-claimed_at > 20:
-                raise RuntimeError(self.last_failure or "选择 500 积分后，官网未进入验证或完成阶段")
-            elif state == "loading" and now-started > 45:
-                raise TimeoutError("官网页面加载超时")
-            time.sleep(0.5)
-        cap = snapshot.get("cap") or {}
-        detail = self.last_failure or f"页面={snapshot.get('path')} 阶段={snapshot.get('state')} Cap={cap.get('status','无')}"
-        raise TimeoutError("官网登录/签到超时: " + detail)
-
-    def __exit__(self, *args):
-        if self.ws:
-            try:
-                # 先请求整个浏览器正常退出，等待子进程停止写入个人资料目录。
-                self.ws.settimeout(2)
-                self.call("Browser.close")
-            except Exception:
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
                 pass
-            try:
-                self.ws.close()
-            except Exception:
-                pass
-        if self.proc and self.proc.poll() is None:
-            try:
-                self.proc.wait(timeout=5)
-            except Exception:
+
+            def _send(self, body, ctype="text/html; charset=utf-8", code=200):
+                if isinstance(body, str):
+                    body = body.encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
                 try:
-                    self.proc.terminate()
-                    self.proc.wait(timeout=5)
+                    self.wfile.write(body)
                 except Exception:
-                    try:
-                        self.proc.kill()
-                        self.proc.wait(timeout=5)
-                    except Exception:
-                        pass
-        if self.profile:
-            for attempt in range(5):
+                    pass
+
+            def _proxy(self, method):
+                tail = self.path[len("/cap/"):] if self.path.startswith("/cap/") else self.path.lstrip("/")
+                target = CapSolver.CAP_ENDPOINT.rstrip("/") + "/" + tail
+                length = int(self.headers.get("Content-Length", 0) or 0)
+                body = self.rfile.read(length) if length else b""
+                if method == "POST" and not body:
+                    body = b"{}"
+                import urllib.request
+                req = urllib.request.Request(target, data=(body if method == "POST" else None), method=method)
+                req.add_header("User-Agent", CapSolver.UA)
+                req.add_header("Origin", "https://" + CapSolver.ORIGIN_HOST)
+                req.add_header("Referer", "https://" + CapSolver.ORIGIN_HOST + "/")
+                req.add_header("Accept", "application/json, text/plain, */*")
+                req.add_header("Content-Type", "application/json")
                 try:
-                    self.profile.cleanup()
+                    resp = urllib.request.urlopen(req, timeout=25, context=ssl._create_unverified_context())
+                    data = resp.read(); code = resp.getcode()
+                except urllib.error.HTTPError as e:
+                    data = e.read(); code = e.code
+                except Exception:
+                    return self._send('{"error":"proxy_failed"}', "application/json", 502)
+                return self._send(data, "application/json", code)
+
+            def do_POST(self):
+                if self.path.startswith("/cap/"):
+                    return self._proxy("POST")
+                return self._send("nf", code=404)
+
+            def do_GET(self):
+                u = urllib.parse.urlparse(self.path)
+                q = urllib.parse.parse_qs(u.query)
+                if u.path == "/":
+                    return self._send(CapSolver.INDEX_HTML.replace("__SK__", CapSolver.SITEKEY))
+                if u.path == "/widget.js":
+                    if widget:
+                        return self._send(widget, "application/javascript")
+                    return self._send("/*x*/", "application/javascript", 404)
+                if u.path == "/tok":
+                    state["token"] = q.get("value", [""])[0]
+                    state["done"] = True
+                    return self._send("ok")
+                if u.path.startswith("/cap/"):
+                    return self._proxy("GET")
+                return self._send("nf", code=404)
+
+        return H
+
+    def solve(self):
+        """返回 cap_token 字符串；失败抛 RuntimeError。"""
+        self._fetch_widget()
+        cert, key = self._gen_cert(self._workdir)
+
+        # 选一个空闲端口
+        import socket
+        sk = socket.socket(); sk.bind(("127.0.0.1", 0)); port = sk.getsockname()[1]; sk.close()
+        self._port = port
+
+        srv = CapSolver._ReuseServer(("127.0.0.1", port), self._make_handler())
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        profile = tempfile.mkdtemp(prefix="cpprof-")
+        args = [
+            "chromium", "--no-sandbox", "--disable-dev-shm-usage",
+            "--disable-blink-features=AutomationControlled",
+            "--no-first-run", "--no-default-browser-check",
+            "--ignore-certificate-errors", "--ignore-certificate-errors-spki-list",
+            "--host-resolver-rules=MAP %s 127.0.0.1" % CapSolver.ORIGIN_HOST,
+            "--user-data-dir=" + profile,
+            "--window-size=1280,900", "--window-position=0,0",
+            "--lang=zh-CN",
+            "--proxy-server=direct://", "--proxy-bypass-list=*",
+            "https://%s:%d/" % (CapSolver.ORIGIN_HOST, port),
+        ]
+        xvfb = ["xvfb-run", "-a", "-s", "-screen 0 1280x900x24"]
+        proc = subprocess.Popen(xvfb + args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        deadline = time.time() + self.timeout
+        try:
+            while time.time() < deadline:
+                if self._state["done"]:
                     break
-                except OSError:
-                    if attempt == 4:
-                        log("  ⚠️ 浏览器临时目录清理未完成，不影响业务状态判定")
-                    else:
-                        time.sleep(0.2 * (attempt + 1))
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.3)
+        finally:
+            try:
+                proc.terminate(); proc.wait(timeout=5)
+            except Exception:
+                try: proc.kill()
+                except Exception: pass
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+            try:
+                shutil.rmtree(profile, ignore_errors=True)
+            except Exception:
+                pass
+
+        if self._state["token"]:
+            return self._state["token"]
+        raise RuntimeError("Cap 求解失败: %s" % (self._state.get("error") or "timeout"))
+
+    class _ReuseServer(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
 
 class RainyunSigner:
     def __init__(self, username: str, password: str):
@@ -586,15 +510,23 @@ class RainyunSigner:
             self.logged_in = True
             return True
         elif code in (10001, 10004):
-            log("  🌐 登录需要 Cap 验证，使用官网登录流程")
+            log("  🌐 登录需要 Cap 验证，启动 Xvfb 求解 cap_token")
             try:
-                with RainyunBrowser(self.sess) as browser:
-                    browser.run(self.username, self.password, checkin=False)
-                info = self.sess.get("/user/")
-                self.logged_in = bool(info and info.get("code") == 200)
-                return self.logged_in
+                cap_token = CapSolver(timeout=120).solve()
+                log("  ✅ cap_token 已获取，带 token 重试登录")
+                result2 = self.sess.post("/user/login",
+                                         data={"field": self.username,
+                                               "password": self.password,
+                                               "cap_token": cap_token})
+                if result2 and result2.get("code") == 200:
+                    self.sess.save_cookies()
+                    self.logged_in = True
+                    log("  ✅ 登录成功！")
+                    return True
+                log(f"  ❌ 带 cap_token 登录失败: {(result2 or {}).get('message', '未知')}")
+                return False
             except Exception as e:
-                log(f"  ❌ 官网登录失败: {type(e).__name__}: {e}")
+                log(f"  ❌ 登录 Cap 求解失败: {type(e).__name__}: {e}")
                 return False
         else:
             log(f"  ❌ 登录失败: {result.get('message', '未知错误')}")
@@ -725,31 +657,38 @@ class RainyunSigner:
     # ---------- 自动过验证码并签到 ----------
 
     def sign_in_with_captcha(self) -> bool:
-        """通过官网新版 Cap 验证领取固定 500 积分。"""
-        log("\n📅 官网 Cap 签到（固定 500 积分）")
+        """用 Xvfb 求 cap_token，带 token 调用签到接口，最后按任务状态复核。"""
+        log("\n📅 官网 Cap 签到（固定 500 积分，Xvfb 求解）")
         try:
-            with RainyunBrowser(self.sess) as browser:
-                browser.run(self.username, self.password, checkin=True)
-            # 以业务接口的每日任务状态复核，避免仅按页面点击判断成功。
-            if self.check_sign_status():
-                log("  ✅ 官网 Cap 签到完成，任务状态已核实")
-                return True
-            self.last_error = "官网流程结束，但任务接口未确认签到完成"
-            log(f"  ❌ {self.last_error}")
+            cap_token = CapSolver(timeout=120).solve()
+            log(f"  🧩 cap_token 已获取: {cap_token[:28]}...")
         except Exception as e:
-            # 页面响应丢失或退出清理异常时，以平台实际任务状态为准。
+            # 求解失败前，先以任务状态为准（可能上一次已成功）
             if self.check_sign_status():
                 self.last_error = ""
-                log("  ✅ 页面流程出现异常，但任务接口已确认签到成功")
+                log("  ✅ cap_token 求解异常，但任务接口已确认签到成功")
                 return True
-            self.last_error = f"官网 Cap 签到失败: {type(e).__name__}: {e}"
+            self.last_error = f"Cap 求解失败: {type(e).__name__}: {e}"
             log(f"  ❌ {self.last_error}")
+            return False
+
+        ok, msg = self.do_checkin(cap_token=cap_token)
+        if ok:
+            log("  ✅ 带 cap_token 签到成功")
+            return True
+
+        # 接口可能已核销成功但响应异常，以任务状态复核
+        if self.check_sign_status():
+            log("  ✅ 接口响应异常，但任务接口已确认签到成功")
+            return True
+        self.last_error = f"带 cap_token 签到失败: {msg}"
+        log(f"  ❌ {self.last_error}")
         return False
 
     # ---------- 入口 ----------
 
-    def do_checkin(self) -> Tuple[bool, str]:
-        """提交新版固定积分奖励；需要 Cap 时交给官网流程。返回 (是否成功, 消息)"""
+    def do_checkin(self, cap_token: str = "") -> Tuple[bool, str]:
+        """提交新版权固定积分奖励；带 cap_token 时一并提交。返回 (是否成功, 消息)"""
         if not self.fetch_csrf():
             log("  ⚠️ CSRF Token 获取失败，继续尝试...")
 
@@ -757,12 +696,14 @@ class RainyunSigner:
             "task_name": "每日签到",
             "reward": "point",
         }
+        if cap_token:
+            payload["cap_token"] = cap_token
         # 直接用 session 发请求（不走 raise_for_status，保留 400 响应体）
         try:
             resp = self.sess.s.post(
                 API_BASE + "/user/reward/tasks",
                 json=payload,
-                timeout=20,
+                timeout=25,
             )
             result = resp.json()
         except Exception as e:
