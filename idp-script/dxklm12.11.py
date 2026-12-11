@@ -21,6 +21,7 @@
 依赖：requests、pycryptodome（或 pyDes）。通知复用青龙 notify.py。
 本期活动：2026-12-11 至 2026-12-31
 核销成功即结束，不调用 reward/submit；奖励发放及到账以活动方为准。
+口令核销后需要在电信app中，我的奖券中，使用该产品，奖品才生效到账。
 """
 from __future__ import annotations
 
@@ -699,6 +700,7 @@ def main(argv=None) -> int:
 
     log("电信口令码兑换启动：账号 %d，口令 %s，活动 %s"
         % (len(accounts), "/".join(codes), cfg.welfare_id))
+    log("口令核销后需要在电信app中，我的奖券中，使用该产品，奖品才生效到账。")
     outcomes: list[Outcome] = []
     for round_no in range(1, cfg.loop + 1):
         def need_run(phone: str) -> bool:
