@@ -2,10 +2,20 @@
 # -*- coding: utf-8 -*-
 # name: 雨云自动签到
 # cron: 44 8,21 * * *
-# 环境变量名称：RAINYUN
-# 单账户填写：账号#密码
-# 多账户填写：账号1#密码1@账号2#密码2
+# 
+# 版本号26.12.12
 #
+# 环境变量名称：RAINYUN
+# 单账户填写：账号#密码[#代理]，方括号表示可选，无需输入。
+# 多账户填写：账号1#密码1@账号2#密码2[#代理]，方括号表示可选，无需输入。
+# 第三段省略或留空时，该账号走本机出口。填写后，仅该账号的雨云 API 和 Cap 验证走代理。
+# 
+# 代理支持 IP:端口、HTTP、HTTPS、SOCKS5、SOCKS5H 和星空代理提取链接。
+# 星空代理地址：https://www.xkdaili.com/?ic=6sfqesfs
+#
+# 带认证的代理 URL 示例：socks5://代理用户:代理密码@proxy.example.com:1080
+# 代理凭据或提取链接只填在青龙环境变量中；请勿将真实凭据写入脚本或提交到仓库。
+# 
 # 新版签到固定领取 500 积分（reward=point），不参与抽奖。
 # 新版 Cap(format=2) 人机验证：hashwx PoW + 动态 instrumentation 探针。
 # 探针会检测 headless/CDP/UA-platform 矛盾等自动化特征 → automated_browser。
@@ -24,6 +34,10 @@ from __future__ import annotations
 import os
 import sys
 import json
+import base64
+import hashlib
+import ipaddress
+import re
 import time
 import random
 import ssl
@@ -78,9 +92,6 @@ except Exception:
     pass
 
 import requests
-import urllib3
-
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # ============================================================
 # 配置常量
@@ -89,29 +100,32 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 API_BASE      = "https://api.v2.rainyun.com"
 APP_URL       = "https://app.rainyun.com"
 
-# ====== 青龙面板配置区（直接修改这里）======
-# 雨云账号列表（支持多账号，格式: [("备注名", "用户名", "密码"), ...]）
+# ====== 青龙面板账号配置 ======
+# 环境变量 RAINYUN 的单账号格式：账号#密码[#代理]，方括号表示可选，无需输入。
+# 多账号用 @ 分隔。示例：RAINYUN=账号1#密码1@账号2#密码2#http://proxy.example.com:8080
+# 第三段省略或留空时，该账号走本机出口。填写后，仅该账号的雨云 API 和 Cap 验证走代理。
+# 代理支持 IP:端口、HTTP、HTTPS、SOCKS5、SOCKS5H 和星空代理提取链接。
+# 带认证的代理 URL 示例：socks5://代理用户:代理密码@proxy.example.com:1080
+# 代理凭据或提取链接只填在青龙环境变量中；请勿将真实凭据写入脚本或提交到仓库。
+# 内置 ACCOUNTS 保留三元组格式：[(备注名, 用户名, 密码), ...]。
 ACCOUNTS = [
     ("账号1", "用户名1", "用户名1密码"),
     ("账号2", "用户名2", "用户名2密码"),
 ]
 
 
-def parse_rainyun_accounts(raw: str) -> List[Tuple[str, str, str]]:
-    """解析 RAINYUN=账号#密码@账号#密码；兼容单账户。"""
-    accounts: List[Tuple[str, str, str]] = []
-    for index, entry in enumerate(str(raw or "").strip().split("@"), 1):
-        entry = entry.strip()
+def parse_rainyun_accounts(raw: str) -> List[Tuple[str, str, str, str]]:
+    """解析 RAINYUN=账号#密码[#代理]，用 @ 分隔多个账号。"""
+    accounts = []
+    for entry in re.split(r"@(?=[^@#]+#)|@+$", (raw or "").strip()):
+        entry = entry.strip().lstrip("@")
         if not entry:
             continue
-        if "#" not in entry:
-            raise ValueError(f"RAINYUN 第 {index} 个账户格式错误：缺少 # 分隔符")
-        username, password = entry.split("#", 1)
-        username = username.strip()
-        password = password.strip()
-        if not username or not password:
-            raise ValueError(f"RAINYUN 第 {index} 个账户格式错误：账号或密码为空")
-        accounts.append((f"账号{len(accounts) + 1}", username, password))
+        username, sep, rest = entry.partition("#")
+        password, _, proxy = rest.partition("#")
+        if not sep or not username.strip() or not password.strip() or "@" in password:
+            raise ValueError(f"RAINYUN 第 {len(accounts) + 1} 个账户格式错误")
+        accounts.append((f"账号{len(accounts) + 1}", username.strip(), password.strip(), proxy.strip()))
     return accounts
 
 SCRIPT_DIR     = os.path.dirname(os.path.abspath(__file__))
@@ -152,7 +166,7 @@ def send_qinglong_notification(title: str, content: str) -> bool:
         print("青龙通知：发送请求成功", flush=True)
         return True
     except Exception as e:
-        print(f"青龙通知：发送失败（{type(e).__name__}: {e}）", flush=True)
+        print(f"青龙通知：发送失败（{type(e).__name__}）", flush=True)
         return False
 
 
@@ -160,10 +174,46 @@ def send_qinglong_notification(title: str, content: str) -> bool:
 # HTTP 会话
 # ============================================================
 
+def resolve_proxy(value: str) -> str:
+    if "://" not in value:
+        value = "http://" + value
+    try:
+        url = urllib.parse.urlsplit(value)
+        if (url.scheme not in {"http", "https", "socks5", "socks5h"}
+                or not url.hostname or url.fragment):
+            raise ValueError()
+        api = url.hostname in {"api1.xkdaili.com", "api2.xkdaili.com", "www.xkdaili.com"} and url.path.lower() == "/tools/xapi.ashx"
+        if not api:
+            if url.port and url.path in {"", "/"} and not url.query:
+                return value
+            raise ValueError()
+    except ValueError:
+        raise ValueError("代理格式无效，请填写代理 URL 或 IP:端口") from None
+    api_url = urllib.parse.urlunsplit(("https", "www.xkdaili.com", url.path, url.query, ""))
+    try:
+        response = requests.get(api_url, timeout=15, allow_redirects=False)
+        response.raise_for_status()
+        if response.is_redirect:
+            raise requests.RequestException("Unexpected proxy API redirect")
+    except requests.RequestException as exc:
+        raise RuntimeError(f"星空代理提取失败（{type(exc).__name__}）") from None
+    address, sep, port = response.text.strip().partition(":")
+    try:
+        ip = ipaddress.IPv4Address(address)
+        if not sep or not port.isascii() or not port.isdecimal() or not 1 <= int(port) <= 65535:
+            raise ValueError()
+    except ValueError:
+        raise RuntimeError("星空代理未返回有效的 IP:端口") from None
+    return f"http://{ip}:{int(port)}"
+
+
 class Session:
-    def __init__(self, username: str = ""):
+    def __init__(self, username: str = "", proxy: str = ""):
+        self.proxy_url = resolve_proxy(proxy) if proxy else None
         self.s = requests.Session()
-        self.s.verify = False
+        self.s.trust_env = False
+        if self.proxy_url:
+            self.s.proxies.update(http=self.proxy_url, https=self.proxy_url)
         self._set_headers()
         self.dev_code      = ""
         self.rain_session  = ""
@@ -199,7 +249,7 @@ class Session:
                 r.raise_for_status()
             return result
         except Exception as e:
-            log(f"  ❌ POST {path} 失败: {e}")
+            log(f"  ❌ POST {path} 失败: {type(e).__name__}")
             return None
 
     def get(self, path, params=None, extra_headers=None):
@@ -214,7 +264,7 @@ class Session:
                 r.raise_for_status()
             return result
         except Exception as e:
-            log(f"  ❌ GET {path} 失败: {e}")
+            log(f"  ❌ GET {path} 失败: {type(e).__name__}")
             return None
 
     def save_cookies(self):
@@ -234,12 +284,20 @@ class Session:
             except Exception:
                 all_data = {}
         all_data[self.username] = cookies
+        temp_name = None
         try:
-            with open(COOKIES_FILE, "w", encoding="utf-8") as f:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=SCRIPT_DIR, delete=False,
+            ) as f:
+                temp_name = f.name
                 json.dump(all_data, f, ensure_ascii=False, indent=2)
-        except Exception:
-            pass
-        log(f"  💾 已保存 Cookies")
+            os.replace(temp_name, COOKIES_FILE)
+            log("  💾 已保存 Cookies")
+        except OSError as exc:
+            log(f"  ⚠️ Cookies 保存失败: {type(exc).__name__}")
+        finally:
+            if temp_name:
+                Path(temp_name).unlink(missing_ok=True)
 
     def load_cookies(self) -> bool:
         if not os.path.exists(COOKIES_FILE):
@@ -306,8 +364,9 @@ class CapSolver:
 })();
 </script></body></html>"""
 
-    def __init__(self, timeout=120):
+    def __init__(self, timeout=120, proxy_url=None):
         self.timeout = timeout
+        self.proxy_url = proxy_url
         self._state = {"token": None, "error": None, "done": False}
         self._workdir = tempfile.mkdtemp(prefix="capwork-")
         self._widget = None
@@ -320,7 +379,7 @@ class CapSolver:
             import urllib.request
             req = urllib.request.Request("https://unpkg.com/@cap.js/widget",
                                          headers={"User-Agent": "Mozilla/5.0"})
-            data = urllib.request.urlopen(req, timeout=20, context=ssl._create_unverified_context()).read()
+            data = urllib.request.urlopen(req, timeout=20).read()
             if len(data) > 5000:
                 open(p, "wb").write(data)
                 self._widget = data
@@ -345,6 +404,7 @@ class CapSolver:
     def _make_handler(self):
         state = self._state
         widget = self._widget
+        proxy_url = self.proxy_url
 
         class H(http.server.BaseHTTPRequestHandler):
             def log_message(self, *a):
@@ -377,8 +437,22 @@ class CapSolver:
                 req.add_header("Accept", "application/json, text/plain, */*")
                 req.add_header("Content-Type", "application/json")
                 try:
-                    resp = urllib.request.urlopen(req, timeout=25, context=ssl._create_unverified_context())
-                    data = resp.read(); code = resp.getcode()
+                    if proxy_url:
+                        with requests.Session() as session:
+                            session.trust_env = False
+                            response = session.request(
+                                method, target, data=req.data, headers=dict(req.header_items()),
+                                proxies={"http": proxy_url, "https": proxy_url},
+                                timeout=25,
+                            )
+                            data, code = response.content, response.status_code
+                    else:
+                        opener = urllib.request.build_opener(
+                            urllib.request.ProxyHandler({}),
+                            urllib.request.HTTPSHandler(),
+                        )
+                        with opener.open(req, timeout=25) as resp:
+                            data, code = resp.read(), resp.getcode()
                 except urllib.error.HTTPError as e:
                     data = e.read(); code = e.code
                 except Exception:
@@ -413,6 +487,15 @@ class CapSolver:
         """返回 cap_token 字符串；失败抛 RuntimeError。"""
         self._fetch_widget()
         cert, key = self._gen_cert(self._workdir)
+        public_key = subprocess.run(
+            ["openssl", "x509", "-in", cert, "-pubkey", "-noout"],
+            check=True, capture_output=True,
+        ).stdout
+        spki = subprocess.run(
+            ["openssl", "pkey", "-pubin", "-outform", "DER"],
+            input=public_key, check=True, capture_output=True,
+        ).stdout
+        local_cert_pin = base64.b64encode(hashlib.sha256(spki).digest()).decode("ascii")
 
         # 选一个空闲端口
         import socket
@@ -430,7 +513,7 @@ class CapSolver:
             "chromium", "--no-sandbox", "--disable-dev-shm-usage",
             "--disable-blink-features=AutomationControlled",
             "--no-first-run", "--no-default-browser-check",
-            "--ignore-certificate-errors", "--ignore-certificate-errors-spki-list",
+            "--ignore-certificate-errors-spki-list=" + local_cert_pin,
             "--host-resolver-rules=MAP %s 127.0.0.1" % CapSolver.ORIGIN_HOST,
             "--user-data-dir=" + profile,
             "--window-size=1280,900", "--window-position=0,0",
@@ -474,10 +557,10 @@ class CapSolver:
 
 
 class RainyunSigner:
-    def __init__(self, username: str, password: str):
+    def __init__(self, username: str, password: str, proxy: str = ""):
         self.username = username
         self.password = password
-        self.sess     = Session(username=username)
+        self.sess     = Session(username=username, proxy=proxy)
         self.logged_in = False
         self.last_error = ""
 
@@ -512,7 +595,7 @@ class RainyunSigner:
         elif code in (10001, 10004):
             log("  🌐 登录需要 Cap 验证，启动 Xvfb 求解 cap_token")
             try:
-                cap_token = CapSolver(timeout=120).solve()
+                cap_token = CapSolver(timeout=120, proxy_url=self.sess.proxy_url).solve()
                 log("  ✅ cap_token 已获取，带 token 重试登录")
                 result2 = self.sess.post("/user/login",
                                          data={"field": self.username,
@@ -631,7 +714,7 @@ class RainyunSigner:
             return False, 0
 
         code = result.get("code")
-        log(f"  📮 提现响应: {json.dumps(result, ensure_ascii=False)}")
+        log(f"  📮 提现响应状态: {code if isinstance(code, int) else '未知'}")
 
         if code == 200:
             log(f"  ✅ 提现成功！已申请 {amount} 积分提现到 {WITHDRAW_TARGET}")
@@ -660,8 +743,8 @@ class RainyunSigner:
         """用 Xvfb 求 cap_token，带 token 调用签到接口，最后按任务状态复核。"""
         log("\n📅 官网 Cap 签到（固定 500 积分，Xvfb 求解）")
         try:
-            cap_token = CapSolver(timeout=120).solve()
-            log(f"  🧩 cap_token 已获取: {cap_token[:28]}...")
+            cap_token = CapSolver(timeout=120, proxy_url=self.sess.proxy_url).solve()
+            log("  🧩 cap_token 已获取")
         except Exception as e:
             # 求解失败前，先以任务状态为准（可能上一次已成功）
             if self.check_sign_status():
@@ -707,7 +790,7 @@ class RainyunSigner:
             )
             result = resp.json()
         except Exception as e:
-            log(f"  ❌ 签到请求异常: {e}")
+            log(f"  ❌ 签到请求异常: {type(e).__name__}")
             return False, "签到请求失败"
 
         code = result.get("code")
@@ -825,7 +908,7 @@ def main():
         # 命令行指定单账号
         account_list = [(args.username, args.username, args.password)]
     elif os.environ.get("RAINYUN"):
-        # 推荐格式：RAINYUN=账号#密码@账号#密码（单账户不需要 @）
+        # 推荐格式：RAINYUN=账号#密码[#代理]@账号#密码[#代理]
         try:
             account_list = parse_rainyun_accounts(os.environ["RAINYUN"])
         except ValueError as e:
@@ -871,7 +954,7 @@ def main():
     all_results = []
     status_failed = False
     cookies_failed = False
-    for idx, (name, username, password) in enumerate(account_list, 1):
+    for idx, (name, username, password, *proxy) in enumerate(account_list, 1):
         print(f"\n{'─'*40}")
         print(f"[{idx}/{len(account_list)}] {name} ({username})")
         print(f"{'─'*40}")
@@ -881,7 +964,17 @@ def main():
             print(f"账号间延迟 {delay:.1f}s...")
             time.sleep(delay)
 
-        signer = RainyunSigner(username, password)
+        try:
+            signer = RainyunSigner(username, password, proxy[0] if proxy else "")
+        except (RuntimeError, ValueError) as exc:
+            print(f"代理初始化失败：{exc}")
+            if args.status:
+                status_failed = True
+            elif args.cookies:
+                cookies_failed = True
+            else:
+                all_results.append({"name": name, "login_ok": False, "sign_ok": False, "points": 0, "error": str(exc)})
+            continue
 
         if args.status:
             if not signer.login():
