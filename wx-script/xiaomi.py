@@ -11,7 +11,6 @@
   YYB_API_KEY / YYB_PROTOCOL_TOKEN       启用协议鉴权时配置，二选一
 
   TTOCR_APPKEY：填入 https://www.ttocr.com 中的 Key 后可完成 App 签到。
-  使用 TTOCR 时，识别请求会携带内置的开发者分成参数 devkey。
 
   MI_COMMUNITY_NOTIFY：可选，默认 1；设为 0 可关闭青龙通知
   MI_COMMUNITY_REF：可选，仅运行指定微信账号标识，便于单账号测试
