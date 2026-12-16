@@ -45,7 +45,6 @@ ql repo "https://github.com/lcmovie/YYB-GO-Script-i.git" "^(wx-script|idp-script
 | 嘉立创签到 | [`jlc.py`](wx-script/jlc.py) |
 | 君品荟签到 | [`jph.js`](wx-script/jph.js) |
 | 微信支付提现笔笔省 | [`txbbs.py`](wx-script/txbbs.py) |
-| 习酒花园 | [`xjhy.py`](wx-script/xjhy.py) |
 | 小米社区任务 | [`xiaomi.py`](wx-script/xiaomi.py) |
 | 中通快递 | [`ztkd.py`](wx-script/ztkd.py) |
 | 平安i动签到 | [`paid.js`](wx-script/paid.js) |
