@@ -89,6 +89,7 @@ ql repo "https://github.com/lcmovie/YYB-GO-Script-i.git" "^(wx-script|idp-script
 | 微软积分 | [`microsoft_rewards.js`](idp-script/microsoft_rewards.js) |
 | 雨云自动签到 | [`Rainyun.py`](idp-script/Rainyun.py) |
 | 电信光耀网龄12月 | [`dxgy12.py`](idp-script/dxgy12.py) |
+| 电信星享会员日12月 | [`dx_hyr_12.py`](idp-script/dx_hyr_12.py) |
 | 电信口令码12.11 | [`dxklm12.11.py`](idp-script/dxklm12.11.py) |
 | 电信AI奇遇 | [`dxai.py`](idp-script/dxai.py) |
 
