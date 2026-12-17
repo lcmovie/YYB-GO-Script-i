@@ -1,6 +1,6 @@
 // name:红色火箭
 // cron: 26 10,13 * * *
-// 红色火箭（华泰基金指慧家） 2026.12.02 单文件版
+// 红色火箭（华泰基金指慧家） 2026.12.17 单文件版
 //
 // 使用：复制本文件到青龙，添加定时任务 task 实际目录/hshj.js。
 // 必填 YYB_SERVER：你自己的已授权 YYB 地址@账号ref，多账号换行；例如 http://127.0.0.1:8000@1
@@ -1284,7 +1284,7 @@ function formatRoeAnswer(value) {
     if (cut >= 0 && Number(digits[cut] || '0') >= 5) cents++;
     const rounded = cents.toString().padStart(3, '0');
     const sign = match[1] === '-' && cents !== 0n ? '-' : '';
-    return sign + rounded.slice(0, -2) + '.' + rounded.slice(-2) + '%';
+    return sign + rounded.slice(0, -2) + '.' + rounded.slice(-2);
 }
 
 async function doRoeReward(session, wxid, cache, cacheKey, activityEntry = null) {
