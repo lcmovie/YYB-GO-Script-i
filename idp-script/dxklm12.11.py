@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # cron: @once
-# name: 电信口令码兑换（一次性）
+# name: 电信口令码12.11
 """
 电信公众号口令码兑换（wapact 口令红包）
 活动页：https://wapact.189.cn:9001/flcj/index.html?welfareId=<活动ID>
@@ -9,8 +9,8 @@
 
 环境变量：
 必填 TELEFEN_AUTH：备注#手机号#服务密码#clientType#androidId（与其他电信脚本共用，多账号换行）
-可选 DXKLM_CODE：口令码，多个用 | 或 , 或换行分隔（默认「电信年终福利」）
-     DXKLM_WELFARE_ID：活动ID（默认 6b126e65007886033fa429c6，12月年终福利口令码活动）
+可选 DXKLM_CODE：口令码，多个用 | 或 , 或换行分隔（默认「电信年末福利」）
+     DXKLM_WELFARE_ID：活动ID（默认 6b0d3286a9dc3c1d8cf9dcf9，12月公众号口令码活动）
      DXKLM_SOURCE：渠道码（默认 P201020101）
      DXKLM_CONCURRENCY：并发账号数（默认 3）
      DXKLM_LOOP：轮询轮数（默认 1；每轮间隔随机 3~8 秒，用于口令刚放出时连抢）
@@ -19,8 +19,9 @@
      DXKLM_NO_NOTIFY=1：不推送通知
 
 依赖：requests、pycryptodome（或 pyDes）。通知复用青龙 notify.py。
-本期活动：2026-12-05 至 2026-12-31
+本期活动：2026-12-11 至 2026-12-31
 核销成功即结束，不调用 reward/submit；奖励发放及到账以活动方为准。
+口令核销后需要在电信app中，我的奖券中，使用该产品，奖品才生效到账。
 """
 from __future__ import annotations
 
@@ -47,9 +48,9 @@ CST = timezone(timedelta(hours=8))
 LOGIN_URL = "https://fnostelecomlogin.iepose.cn/api/step1_login"
 TICKET_URL = "https://appgologin.189.cn:9031/map/clientXML"
 BASE = "https://wapact.189.cn:9001"
-WELFARE_ID = "6b126e65007886033fa429c6"
+WELFARE_ID = "6b0d3286a9dc3c1d8cf9dcf9"
 SOURCE = "P201020101"
-DEFAULT_CODE = "电信年终福利"
+DEFAULT_CODE = "电信年末福利"
 DES_KEY = b"1234567`90koiuyhgtfrdews"
 
 # TELEFEN_AUTH 记录格式：备注#手机号#服务密码#clientType(含 4 个 # 段)#androidId(16位hex偏移+2)
@@ -699,6 +700,7 @@ def main(argv=None) -> int:
 
     log("电信口令码兑换启动：账号 %d，口令 %s，活动 %s"
         % (len(accounts), "/".join(codes), cfg.welfare_id))
+    log("口令核销后需要在电信app中，我的奖券中，使用该产品，奖品才生效到账。")
     outcomes: list[Outcome] = []
     for round_no in range(1, cfg.loop + 1):
         def need_run(phone: str) -> bool:

@@ -45,8 +45,7 @@ ql repo "https://github.com/lcmovie/YYB-GO-Script-i.git" "^(wx-script|idp-script
 | 嘉立创签到 | [`jlc.py`](wx-script/jlc.py) |
 | 君品荟签到 | [`jph.js`](wx-script/jph.js) |
 | 微信支付提现笔笔省 | [`txbbs.py`](wx-script/txbbs.py) |
-| 习酒花园 | [`xjhy.py`](wx-script/xjhy.py) |
-| 小米社区签到 | [`miqd.py`](wx-script/miqd.py) |
+| 小米社区任务 | [`xiaomi.py`](wx-script/xiaomi.py) |
 | 中通快递 | [`ztkd.py`](wx-script/ztkd.py) |
 | 平安i动签到 | [`paid.js`](wx-script/paid.js) |
 | 长虹智慧家 | [`chzhjj.py`](wx-script/chzhjj.py) |
@@ -72,12 +71,11 @@ ql repo "https://github.com/lcmovie/YYB-GO-Script-i.git" "^(wx-script|idp-script
 | 移动云盘（code版） | [`ydyp_code.py`](wx-script/ydyp_code.py) |
 | 顺丰速运自动任务 | [`sfsy.py`](wx-script/sfsy.py) |
 | 影视飓风 | [`YSJF.js`](wx-script/YSJF.js) |
-| 铛铛一下 | [`DDYX.py`](wx-script/DDYX.py) |
 | 海信爱家 | [`hxaj.js`](wx-script/hxaj.js) |
 | 囤囤熊 | [`ttx.py`](wx-script/ttx.py) |
-| 元享签到换好礼 | [`yxqd.py`](wx-script/yxqd.py) |
 | 交个朋友签到 | [`jgpy.js`](wx-script/jgpy.js) |
 | 绿蜜蜂签到 | [`lmf.py`](wx-script/lmf.py) |
+| 乐学先锋领鸡蛋 | [`lxxf.py`](wx-script/lxxf.py) |
 
 ## 独立脚本
 
@@ -91,7 +89,8 @@ ql repo "https://github.com/lcmovie/YYB-GO-Script-i.git" "^(wx-script|idp-script
 | 微软积分 | [`microsoft_rewards.js`](idp-script/microsoft_rewards.js) |
 | 雨云自动签到 | [`Rainyun.py`](idp-script/Rainyun.py) |
 | 电信光耀网龄12月 | [`dxgy12.py`](idp-script/dxgy12.py) |
-| 电信口令码兑换（一次性） | [`dxklm12.py`](idp-script/dxklm12.py) |
+| 电信星享会员日12月 | [`dx_hyr_12.py`](idp-script/dx_hyr_12.py) |
+| 电信口令码12.11 | [`dxklm12.11.py`](idp-script/dxklm12.11.py) |
 | 电信AI奇遇 | [`dxai.py`](idp-script/dxai.py) |
 
 各脚本所需环境变量、依赖和定时规则请查看对应文件头部说明。
