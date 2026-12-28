@@ -24,6 +24,7 @@ cron: 30 8 * * *
                    「今日已完成但未领取」的任务会自动补领，此处一般无需填写
   PURCOTTON_DELAY  浏览任务之间的等待秒数，默认 5
   PURCOTTON_SG     默认 1，设 0 关闭「种棉花」
+  PURCOTTON_SG_DAILY_WATER 默认 1；种棉花树旁「xx g 可领取」每日水滴（POST get-today-water，每天 1 次）
   PURCOTTON_SG_SUNSHINE 默认 1；种棉花自动收取页面上的阳光气泡（每次 +20，领到当日上限）
   PURCOTTON_SG_SUNSHINE_MAX 单次最多领取阳光次数，默认 20
   PURCOTTON_SG_USE_SUNSHINE 默认 1；收阳光后自动「使用阳光」：消耗 100 阳光换
@@ -228,6 +229,10 @@ def refresh_token_by_yyb(acc):
             member = as_dict(body.get("member"))
             if member.get("phone"):
                 acc["phone"] = str(member["phone"])
+            # 会员积分（积分页显示可用积分 availablePoint；accountAllPoint 为累计积分）
+            if member.get("availablePoint") is not None or member.get("accountAllPoint") is not None:
+                acc["points"] = member.get("availablePoint")
+                acc["points_all"] = member.get("accountAllPoint")
             log("YYB 登录成功: phone=%s nickname=%s token=***（长度 %d）" %
                 (mask_phone(member.get("phone") or acc.get("phone")), member.get("nickname") or "", len(token)))
             return True
@@ -365,18 +370,42 @@ def brief(body, limit=400):
     return s if len(s) <= limit else s[:limit] + "..."
 
 
+_SIGNED_HINTS = ("已签到", "已经签到", "重复签", "不用重复", "今日已签", "签到成功")
+_CAP_HINTS = ("达到上限", "已达上限", "已达今日上限", "次数已用完")
+
+
+def _msg_of(resp):
+    """取接口返回里的提示文案（兼容 message / msg / error）"""
+    if not isinstance(resp, dict):
+        return ""
+    return str(resp.get("message") or resp.get("msg") or resp.get("error") or "")
+
+
 def do_sign_in(acc):
     url = NMP_BASE + "/api/new/member/sign/signIn"
     sign_id = os.environ.get("PURCOTTON_SIGN_ID", SIGN_ID_DEFAULT)
     body = {"signType": 1, "signInId": sign_id}
     status, resp = http_request("POST", url, make_headers_nmp(acc), json_body=body)
-    msg = str(resp.get("message") or resp.get("msg") or "")
-    if "已经签到" in msg or "已签到" in msg:
+    msg = _msg_of(resp)
+    if any(h in msg for h in _SIGNED_HINTS):
         log("签到 -> 今日已签到 | %s" % brief(resp))
         return True, resp
-    ok = is_ok(resp)
-    log("签到 signInId=%s -> HTTP %s %s | %s" % (sign_id, status, "OK" if ok else "FAIL", brief(resp)))
-    return ok, resp
+    if is_ok(resp):
+        log("签到 signInId=%s -> HTTP %s OK | %s" % (sign_id, status, brief(resp)))
+        return True, resp
+    # 首次请求判失败时重试一次：若首次其实已签成功但返回异常，重试会返回「当天已经签到」即可判成功
+    time.sleep(random.uniform(1.5, 2.5))
+    status2, resp2 = http_request("POST", url, make_headers_nmp(acc), json_body=body)
+    msg2 = _msg_of(resp2)
+    if any(h in msg2 for h in _SIGNED_HINTS):
+        log("签到 signInId=%s -> 重试后确认今日已签到 | %s" % (sign_id, brief(resp2)))
+        return True, resp2
+    if is_ok(resp2):
+        log("签到 signInId=%s -> 重试 HTTP %s OK | %s" % (sign_id, status2, brief(resp2)))
+        return True, resp2
+    log("签到 signInId=%s -> HTTP %s FAIL | %s | 重试仍失败: %s" %
+        (sign_id, status, brief(resp), brief(resp2)))
+    return False, resp2
 
 
 def do_complete_task(acc, action, source="guoyuan"):
@@ -386,6 +415,11 @@ def do_complete_task(acc, action, source="guoyuan"):
     headers["content-type"] = "application/x-www-form-urlencoded;charset=UTF-8"
     data = {"action": action, "phone": acc["phone"], "from": source}
     status, resp = http_request("POST", url, headers, data=data)
+    msg = _msg_of(resp)
+    if any(h in msg for h in _CAP_HINTS):
+        log("浏览任务 action=%s(%s) -> 今日已达上限（视为已完成） | %s" %
+            (action, source, brief(resp)))
+        return True, resp
     ok = is_ok(resp)
     log("浏览任务 action=%s(%s) -> HTTP %s %s | %s" %
         (action, source, status, "OK" if ok else "FAIL", brief(resp)))
@@ -809,6 +843,27 @@ def do_sg_use_sunshine(acc):
     return cnt, boosted, balance
 
 
+def do_sg_daily_water(acc):
+    """种棉花每日水滴：树旁「xx g 可领取」气泡（POST /api/get-today-water，无需签名）
+    每天 1 次，index.today != user_info.get_water_date 表示今日未领；次日可再领。
+    返回 1=本次领取成功, 0=今日已领或失败"""
+    headers = make_headers_sg(acc)
+    _, idx = http_request("GET", SG_BASE + "/api/index", headers)
+    if not is_ok(idx):
+        log("种棉花每日水滴: 首页获取失败 | %s" % brief(idx))
+        return 0
+    d = as_dict(idx.get("data"))
+    today = str(d.get("today") or "")
+    gwd = str(as_dict(d.get("user_info")).get("get_water_date") or "")
+    if today and gwd == today:
+        log("种棉花每日水滴: 今日已领（%s）" % gwd)
+        return 0
+    st, r = http_request("POST", SG_BASE + "/api/get-today-water", headers, json_body={})
+    ok = is_ok(r)
+    log("种棉花每日水滴 -> HTTP %s %s | %s" % (st, "OK" if ok else "FAIL", brief(r, 260)))
+    return 1 if ok else 0
+
+
 def do_sg_collect_sunshine(acc):
     """种棉花收取阳光（页面上的阳光气泡）：POST /api/get-sunshine {time, timestamp, sign}
     每次 +sunshine_value（默认 20），直到返回「没有可领取的阳光」/ 非 200 / 达到上限。
@@ -1127,12 +1182,14 @@ def run_factory(acc):
         _, home_resp, home_ok = cf_post(acc, "index")
     user, tree, user_info = {}, {}, {}
     water_before = None
+    coin_before = None
     if home_ok:
         hdata = as_dict(home_resp.get("data"))
         user = hdata.get("user") or {}
         tree = hdata.get("tree") or {}
         user_info = hdata.get("user_info") or {}
         water_before = user.get("water")
+        coin_before = user.get("balance")
         log("棉花工厂首页: 棉力值=%s | 树id=%s 等级=%s 进度=%s/%s" %
             (water_before, tree.get("id"), tree.get("status"), tree.get("drop_cnt"), tree.get("milestone")))
         # 储压器「闪电」每日棉力：tree.status>=2 且今日未领时 POST get-today-water
@@ -1287,15 +1344,20 @@ def run_factory(acc):
     # 7) 结束状态汇总
     _, home2, ok2 = cf_post(acc, "index")
     water_after = water_before
+    coin_after = coin_before
     if ok2:
         user2 = (as_dict(home2.get("data")).get("user") or {})
         water_after = user2.get("water")
+        coin_after = user2.get("balance")
         tree2 = (as_dict(home2.get("data")).get("tree") or {})
-        log("棉花工厂完成: 自动处理 %d 个任务，跳过 %d 个需手动任务 | 棉力值 %s -> %s | 树进度 %s/%s" %
-            (done_count, skipped, water_before, water_after, tree2.get("drop_cnt"), tree2.get("milestone")))
+        log("棉花工厂完成: 自动处理 %d 个任务，跳过 %d 个需手动任务 | 棉力值 %s -> %s | 棉棉币 %s -> %s | 树进度 %s/%s" %
+            (done_count, skipped, water_before, water_after, coin_before, coin_after,
+             tree2.get("drop_cnt"), tree2.get("milestone")))
     else:
         log("棉花工厂完成: 自动处理 %d 个任务，跳过 %d 个需手动任务" % (done_count, skipped))
-    return "棉花工厂:%d任务 棉力值%s->%s" % (done_count, water_before, water_after)
+    coin_txt = ("%s->%s" % (coin_before, coin_after)) if str(coin_before) != str(coin_after) else str(coin_after)
+    return "棉花工厂:%d任务 棉力值%s->%s 棉棉币:%s" % (
+        done_count, water_before, water_after, coin_txt)
 
 
 def run_account(line, index):
@@ -1311,6 +1373,11 @@ def run_account(line, index):
         (index, acc["appid"], len(acc["token"])))
     delay = float(os.environ.get("PURCOTTON_DELAY", "5"))
     summary = []
+    # 会员积分（来自 YYB 登录响应 member.availablePoint / accountAllPoint）
+    if acc.get("points") is not None or acc.get("points_all") is not None:
+        pts = acc.get("points") if acc.get("points") is not None else acc.get("points_all")
+        summary.append("积分:%s" % pts)
+        log("会员积分: 可用=%s 累计=%s" % (acc.get("points"), acc.get("points_all")))
 
     if os.environ.get("PURCOTTON_SG", "1") != "0":
         log("----- 种棉花 -----")
@@ -1327,6 +1394,15 @@ def run_account(line, index):
         except Exception as e:
             log("种棉花初始种树异常: %s" % e)
         time.sleep(random.uniform(0.6, 1.2))
+
+        # 0.6 每日水滴：树旁「xx g 可领取」气泡（每天 1 次，POST get-today-water）
+        if os.environ.get("PURCOTTON_SG_DAILY_WATER", "1") != "0":
+            try:
+                if do_sg_daily_water(acc):
+                    summary.append("每日水滴:已领")
+            except Exception as e:
+                log("种棉花每日水滴异常: %s" % e)
+            time.sleep(random.uniform(1.0, 1.8))
 
         # 1. 每日签到
         ok, _ = do_sign_in(acc)
@@ -1419,6 +1495,17 @@ def run_account(line, index):
             except Exception as e:
                 log("种棉花浇水异常: %s" % e)
                 summary.append("浇水:异常(%s)" % e)
+
+        # 7. 输出种棉花累计收获棉花重量（页面顶部 user.balance/1000 = kg）
+        try:
+            _, idx_resp = http_request("GET", SG_BASE + "/api/index", make_headers_sg(acc))
+            sg_u = as_dict(as_dict(idx_resp.get("data")).get("user")) if isinstance(idx_resp, dict) else {}
+            if sg_u.get("balance") is not None:
+                kg = float(sg_u.get("balance") or 0) / 1000.0
+                summary.append("种棉花:%gkg" % kg)
+                log("种棉花资产: 棉花=%gkg | 水滴=%s" % (kg, sg_u.get("water")))
+        except Exception as e:
+            log("种棉花资产读取异常: %s" % e)
 
     if os.environ.get("PURCOTTON_CF", "1") != "0":
         try:
