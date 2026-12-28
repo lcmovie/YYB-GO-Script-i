@@ -9,7 +9,7 @@
 
 环境变量：
 必填 TELEFEN_AUTH：备注#手机号#服务密码#clientType#androidId（与其他电信脚本共用，多账号换行）
-可选 DXKLM_CODE：口令码，多个用 | 或 , 或换行分隔（默认「电信年末福利」）
+可选 DXKLM_CODE：口令码，多个用 | 或 , 或换行分隔（默认「电信年末福利|羊帆电信|福羊添翼」）
      DXKLM_WELFARE_ID：活动ID（默认 6b0d3286a9dc3c1d8cf9dcf9，12月公众号口令码活动）
      DXKLM_SOURCE：渠道码（默认 P201020101）
      DXKLM_CONCURRENCY：并发账号数（默认 3）
@@ -20,7 +20,8 @@
 
 依赖：requests、pycryptodome（或 pyDes）。通知复用青龙 notify.py。
 本期活动：2026-12-11 至 2026-12-31
-核销成功即结束，不调用 reward/submit；奖励发放及到账以活动方为准。
+仅执行口令核销，不调用 reward/submit；奖励发放及到账以活动方为准。
+多个口令逐个核销，按账号和口令分别记录结果，已完成的口令自动跳过。
 口令核销后需要在电信app中，我的奖券中，使用该产品，奖品才生效到账。
 """
 from __future__ import annotations
@@ -50,7 +51,7 @@ TICKET_URL = "https://appgologin.189.cn:9031/map/clientXML"
 BASE = "https://wapact.189.cn:9001"
 WELFARE_ID = "6b0d3286a9dc3c1d8cf9dcf9"
 SOURCE = "P201020101"
-DEFAULT_CODE = "电信年末福利"
+DEFAULT_CODE = "电信年末福利|羊帆电信|福羊添翼"
 DES_KEY = b"1234567`90koiuyhgtfrdews"
 
 # TELEFEN_AUTH 记录格式：备注#手机号#服务密码#clientType(含 4 个 # 段)#androidId(16位hex偏移+2)
@@ -378,9 +379,12 @@ class ActivitySession:
         if resp.status_code != 200:
             raise TaskError(group, "HTTP_%d" % resp.status_code)
         try:
-            return resp.json()
+            data = resp.json()
         except ValueError:
             raise TaskError(group, "INVALID_JSON") from None
+        if not isinstance(data, dict):
+            raise TaskError(group, "INVALID_RESPONSE")
+        return data
 
     def dispatch_login(self, ticket: str) -> dict:
         """loginType=1 走 ticket 授权；4 是页面分享 id，两者不通用。"""
@@ -405,7 +409,10 @@ class ActivitySession:
                           json={"code": code, "welfareId": welfare_id, "userId": self.info["userId"]})
         if data.get("code") != 0:
             raise TaskError("口令校验", data.get("err") or data.get("code"))
-        return data.get("biz") or {}
+        biz = data.get("biz") or {}
+        if not isinstance(biz, dict):
+            raise TaskError("口令校验", "INVALID_RESPONSE")
+        return biz
 
     def code_write_off(self, code: str) -> tuple[int, str]:
         body = {
@@ -432,7 +439,7 @@ class ActivitySession:
 
 # ------------------------------------------------------------------ 状态
 class State:
-    """活动期内按手机号记录结果：同号仅限兑换一次，成功后不再请求。"""
+    """按手机号及口令记录结果，兼容旧版单口令成功记录。"""
 
     def __init__(self, directory: Path, welfare_id: str):
         self.path = Path(directory) / ("%s.json" % welfare_id)
@@ -455,6 +462,30 @@ class State:
             self.data["accounts"][phone] = entry
             atomic_json(self.path, self.data)
 
+    def get_code(self, phone: str, code: str) -> dict:
+        record = self.get(phone)
+        codes = record.get("codes")
+        if isinstance(codes, dict) and isinstance(codes.get(code), dict):
+            return dict(codes[code])
+        if record.get("code") == code:
+            return {k: v for k, v in record.items() if k != "codes"}
+        return {}
+
+    def put_code(self, phone: str, code: str, entry: dict):
+        with self.lock:
+            record = dict(self.data["accounts"].get(phone) or {})
+            codes = dict(record.get("codes") or {})
+            old_code = record.get("code")
+            if old_code and old_code not in codes:
+                codes[old_code] = {k: v for k, v in record.items() if k != "codes"}
+            saved = dict(entry, code=code)
+            codes[code] = saved
+            record.update(saved)
+            record["codes"] = codes
+            self.data["accounts"][phone] = record
+            self.data["version"] = 2
+            atomic_json(self.path, self.data)
+
 
 # ------------------------------------------------------------------ 单账号执行
 @dataclass
@@ -471,7 +502,7 @@ class Outcome:
 
     @property
     def status_text(self) -> str:
-        return {"success": "核销成功", "done": "已兑换过", "skipped": "跳过",
+        return {"success": "核销成功", "partial": "部分完成", "done": "已兑换过", "skipped": "跳过",
                 "failed": "未成功", "pending": "待定"}.get(self.status, self.status)
 
 
@@ -493,16 +524,10 @@ def parse_time(text: str) -> Optional[datetime]:
 def run_account(account: Account, cfg: "Config", cache: TokenCache, state: State,
                 log: Logger) -> Outcome:
     result = Outcome(account)
-    record = state.get(account.phone)
-    if record.get("status") == "success" and not cfg.force:
-        result.status, result.prize = "done", record.get("prize", "")
-        result.detail = "本地记录已兑换"
-        log("%s 已兑换过（%s），跳过" % (account.label, result.prize), account)
-        return result
-    # 核销提示「已使用」只对当次口令有效：换了新口令仍要给账号一次机会
-    if record.get("status") == "done" and record.get("code") in cfg.codes and not cfg.force:
-        result.status, result.detail = "done", record.get("detail") or "已兑换过"
-        log("%s 口令[%s]已兑换过，跳过" % (account.label, record.get("code")), account)
+    if not cfg.force and all(state.get_code(account.phone, code).get("status") in ("success", "done")
+                             for code in cfg.codes):
+        result.status, result.detail = "done", "所选口令均已完成"
+        log("%s 所选口令均已完成，跳过" % account.label, account)
         return result
 
     activity_url = "%s/flcj/index.html?ticket=$ticket$&welfareId=%s&cmpid=" % (BASE, cfg.welfare_id)
@@ -549,46 +574,56 @@ def run_account(account: Account, cfg: "Config", cache: TokenCache, state: State
         log("%s %s" % (account.label, result.detail), account)
         return result
 
+    new_successes, already_done, errors = [], [], []
     for code in list(dict.fromkeys(cfg.codes + codes_from_rule(welfare.get("rule", "")))):
+        if not cfg.force and state.get_code(account.phone, code).get("status") in ("success", "done"):
+            already_done.append(code)
+            log("%s 口令[%s]已有完成记录，跳过" % (account.label, code), account)
+            continue
         try:
             checked = session.code_check(code, cfg.welfare_id)
         except TaskError as exc:
-            result.detail = "口令[%s]：%s" % (code, exc)
+            errors.append("口令[%s]：%s" % (code, exc))
             log("%s 口令[%s]校验失败 %s" % (account.label, code, exc), account)
             continue
         if checked.get("result") is not True:
-            result.detail = "口令[%s]无效或已失效" % code
+            errors.append("口令[%s]无效或已失效" % code)
             log("%s 口令[%s]无效或已失效" % (account.label, code), account)
             continue
         # 核销即完成；奖励由活动自动发放，不主动调用发奖接口。
         try:
             code_rc, code_err = session.code_write_off(code)
         except TaskError as exc:
-            result.detail = "口令[%s]：%s" % (code, exc)
+            errors.append("口令[%s]：%s" % (code, exc))
             log("%s 口令[%s]核销失败 %s" % (account.label, code, exc), account)
             continue
         if code_rc != 0:
             if "已使用" in code_err:
-                result.status, result.detail = "done", code_err
                 log("%s 口令[%s]核销提示：%s（视为已兑换过）" % (account.label, code, code_err), account)
-                if record.get("status") != "success":
-                    state.put(account.phone, {"status": "done", "code": code, "detail": code_err,
-                                              "at": now.strftime("%Y-%m-%d %H:%M:%S")})
-                return result
+                state.put_code(account.phone, code, {"status": "done", "detail": code_err,
+                                                     "at": now.strftime("%Y-%m-%d %H:%M:%S")})
+                already_done.append(code)
+                continue
             log("%s 口令[%s]核销失败：%s" % (account.label, code, code_err), account)
-            result.detail = "口令[%s]核销失败：%s" % (code, code_err or code_rc)
+            errors.append("口令[%s]核销失败：%s" % (code, code_err or code_rc))
             continue
-        result.status = "success"
-        result.detail = "口令已核销，奖励由活动自动发放"
         log("%s 口令[%s]核销成功，奖励由活动自动发放" % (account.label, code), account)
-        state.put(account.phone, {"status": "success", "code": code, "stage": "write_off",
-                                  "detail": result.detail,
-                                  "at": now.strftime("%Y-%m-%d %H:%M:%S")})
-        return result
+        state.put_code(account.phone, code, {"status": "success", "stage": "write_off",
+                                            "detail": "口令已核销，奖励由活动自动发放",
+                                            "at": now.strftime("%Y-%m-%d %H:%M:%S")})
+        new_successes.append(code)
 
-    if result.status == "pending":
-        result.status = "failed"
-        result.detail = result.detail or "无可用口令"
+    if errors:
+        result.status = "partial" if new_successes or already_done else "failed"
+        parts = (["核销成功：" + "、".join(new_successes)] if new_successes else [])
+        if already_done:
+            parts.append("已完成：" + "、".join(already_done))
+        result.detail = "；".join(parts + errors)
+    elif new_successes:
+        result.status = "success"
+        result.detail = "本次核销成功 %d 个口令：%s" % (len(new_successes), "、".join(new_successes))
+    else:
+        result.status, result.detail = "done", "所选口令均已完成"
     return result
 
 
@@ -704,14 +739,10 @@ def main(argv=None) -> int:
     outcomes: list[Outcome] = []
     for round_no in range(1, cfg.loop + 1):
         def need_run(phone: str) -> bool:
-            rec = state.get(phone)
             if cfg.force:
                 return True
-            if rec.get("status") == "success":
-                return False
-            if rec.get("status") == "done" and rec.get("code") in cfg.codes:
-                return False
-            return True
+            return any(state.get_code(phone, code).get("status") not in ("success", "done")
+                       for code in cfg.codes)
 
         pending = [a for a in accounts if need_run(a.phone)]
         if not pending:
@@ -739,7 +770,7 @@ def main(argv=None) -> int:
         log("· " + item.text, item.account)
     if cfg.notify:
         push_notice(log)
-    return 0 if success or all(o.status in ("done", "skipped") for o in latest.values()) else 1
+    return 0 if all(o.status in ("success", "done", "skipped") for o in latest.values()) else 1
 
 
 if __name__ == "__main__":
