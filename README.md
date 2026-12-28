@@ -76,6 +76,7 @@ ql repo "https://github.com/lcmovie/YYB-GO-Script-i.git" "^(wx-script|idp-script
 | 交个朋友签到 | [`jgpy.js`](wx-script/jgpy.js) |
 | 绿蜜蜂签到 | [`lmf.py`](wx-script/lmf.py) |
 | 乐学先锋领鸡蛋 | [`lxxf.py`](wx-script/lxxf.py) |
+| 同程旅行里程签到福利日常 | [`tclx.py`](wx-script/tclx.py) |
 
 ## 独立脚本
 
