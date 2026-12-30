@@ -6659,9 +6659,7 @@ def _notify_or_skip(summaries, summary_text, blocked=False):
         print("ℹ️ 本轮无异常，按 WORKBUDDY_NOTIFY=fail 跳过推送", flush=True)
         return
     try:
-        failed = [str(sm["idx"]) for sm in summaries if sm.get("auth_error")]
-        title = "⚠️ 登录失败 账号" + ",".join(failed) if failed else ("✅" if _notify_ok(summaries) else "⚠️")
-        send_notify(title + " WorkBuddy 签到报告", summary_text)
+        send_notify("WorkBuddy 签到", summary_text)
     except Exception as exc:
         print("⚠️ 通知发送异常（不影响结果）：%s" % str(exc)[:160], flush=True)
 
