@@ -6,7 +6,7 @@
 name: WorkBuddy 签到
 cron: 31 7,12,23 * * *
 
-WorkBuddy 签到 v1.10.1 · YYB / CK 双通道
+WorkBuddy 签到 v1.10.2 · YYB / CK 双通道
 适配上游 v3.65（Release v71） https://github.com/L0NE-6/WorkBuddy-Daily
 维护者 lcmovie  https://github.com/lcmovie/YYB-GO-Script-i
 YYB 项目  https://github.com/525815266/YYB-Go-Enhanced
@@ -22,7 +22,7 @@ YYB 项目  https://github.com/525815266/YYB-Go-Enhanced
     AT 为访问令牌，RT 为刷新令牌。只填 AT 时，过期后需手动更新。
 
   混合运行时先执行 YYB，再执行 CK，账号按此顺序从 1 开始编号。
-  按 WorkBuddy UID 去重，已识别的 YYB 账号不再通过 CK 重复执行。
+  按 WorkBuddy UID 去重，YYB 登录成功后跳过同账号 CK，登录失败则由 CK 接替。
 
 【主要功能】
   每日签到与状态回查、成长任务、发现应用、活跃地图、旅行及奖励领取。
@@ -75,7 +75,7 @@ try:
 except Exception:
     pass
 
-VERSION = "1.10.1"
+VERSION = "1.10.2"
 UPSTREAM_VERSION = "3.65"
 UPSTREAM_COMMIT = "5d8739adf403c2ee8317f0ee8acea6c7e333f9a4"
 APP_ID = "wx907c65e5e107ddcf"                     # WorkBuddy 小程序 AppID
@@ -1028,11 +1028,9 @@ def run_sign_retry_only(accounts):
         seen_uids = set()
         for account in accounts:
             entry = state.data["accounts"].get(account.key, {})
-            uid = entry.get("uid")
+            uid = account.uid if isinstance(account, CKAccount) else entry.get("uid")
             if not isinstance(uid, str) or uid in seen_uids or not retries.due(uid):
                 continue
-            seen_uids.add(uid)
-            retries.reserve(uid)
             processed += 1
             client = channel_client(account, state)
             try:
@@ -1040,6 +1038,8 @@ def run_sign_retry_only(accounts):
                 if client.uid != uid:
                     retries.clear(uid)
                     raise SafeError("签到重试账号身份已变化")
+                seen_uids.add(uid)
+                retries.reserve(uid)
                 line, _checked = _run_checkin(client, scheduled=True)
                 print("账号%d：%s" % (account.number, line), flush=True)
             except SafeError as exc:
@@ -6102,6 +6102,7 @@ def growth_task_rows(s, headers=None, path="/v2/activity/growth/tasks"):
 def query_account(client, account):
     """查询模式不调用准备、签到、领奖、对话；仅认证及读取状态。"""
     client.authenticate()
+    client.verified_uid = client.uid
     s = client.api_session()
     kind, prof, message = growth_probe(s)
     if kind in ("restricted", "channel"):
@@ -6151,6 +6152,7 @@ def run_account(idx, client, account, do_desktop):
 
     try:
         client.authenticate()
+        client.verified_uid = client.uid
     except SafeError as e:
         log("")
         log("╭─ 👤 账号%d  %s" % (idx, note))
@@ -6746,6 +6748,7 @@ def main(argv=None):
     try:
         with State(os.getenv("WB_CACHE_DIR") or default_cache_dir()) as state:
             seen_uids = set()
+            failed_yyb = set()
             for account in accounts:
                 if isinstance(account, CKAccount) and account.uid in seen_uids:
                     print("账号%d：CK 与前序账号重复，跳过" % account.number, flush=True)
@@ -6757,6 +6760,9 @@ def main(argv=None):
                 client = None
                 try:
                     client = channel_client(account, state)
+                    client.verified_uid = None
+                    if isinstance(account, CKAccount) and account.uid in failed_yyb:
+                        print("账号%d：YYB 登录失败，尝试由 CK 接替" % account.number, flush=True)
                     if args.query:
                         summary = query_account(client, account)
                         reports.append(summary)
@@ -6775,9 +6781,11 @@ def main(argv=None):
                                     "checked": False, "checkin": "", "credits": "", "usage": "", "streak": "?"})
                 finally:
                     if client:
-                        uid = client.uid or client.entry.get("uid")
-                        if uid:
-                            seen_uids.add(uid)
+                        # 仅认证通过才占用 UID。业务中途失败也不重复执行。
+                        if client.verified_uid:
+                            seen_uids.add(client.verified_uid)
+                        elif not isinstance(account, CKAccount):
+                            failed_yyb.add(client.uid or client.entry.get("uid"))
                         client.session.close()
     except SafeError as exc:
         errors.append(str(exc))
