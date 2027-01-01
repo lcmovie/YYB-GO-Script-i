@@ -91,7 +91,6 @@ ql repo "https://github.com/lcmovie/YYB-GO-Script-i.git" "^(wx-script|idp-script
 | 雨云自动签到 | [`Rainyun.py`](idp-script/Rainyun.py) |
 | 电信光耀网龄12月 | [`dxgy12.py`](idp-script/dxgy12.py) |
 | 电信AI奇遇 | [`dxai.py`](idp-script/dxai.py) |
-| 电信好运连连大转盘 | [`dxhyll12.py`](idp-script/dxhyll12.py) |
 
 各脚本所需环境变量、依赖和定时规则请查看对应文件头部说明。
 
