@@ -6,8 +6,8 @@
 name: WorkBuddy 签到
 cron: 31 7,12,23 * * *
 
-WorkBuddy 签到 v1.10.2 · YYB / CK 双通道
-适配上游 v3.65（Release v71） https://github.com/L0NE-6/WorkBuddy-Daily
+WorkBuddy 签到 v1.10.3 · YYB / CK 双通道
+适配上游 v3.69（Release v75） https://github.com/L0NE-6/WorkBuddy-Daily
 维护者 lcmovie  https://github.com/lcmovie/YYB-GO-Script-i
 YYB 项目  https://github.com/525815266/YYB-Go-Enhanced
 
@@ -75,9 +75,9 @@ try:
 except Exception:
     pass
 
-VERSION = "1.10.2"
-UPSTREAM_VERSION = "3.65"
-UPSTREAM_COMMIT = "5d8739adf403c2ee8317f0ee8acea6c7e333f9a4"
+VERSION = "1.10.3"
+UPSTREAM_VERSION = "3.69"
+UPSTREAM_COMMIT = "c5e03d4305479fcbaa82ee15a2ac981545e3d865"
 APP_ID = "wx907c65e5e107ddcf"                     # WorkBuddy 小程序 AppID
 LOGIN_URL = "https://www.codebuddy.cn/v2/plugin/login/token"
 PROFILE_URL = "https://www.codebuddy.cn/v2/as/wechatmp/user/profile"
@@ -5117,6 +5117,11 @@ def _center_request(s, method, path, body=None):
     return 0, {}
 
 
+CAMPAIGN_LOTTERY_POOLS = {
+    "campaign_202612": ("campaign_202612_year", "campaign_202612_month"),
+}
+
+
 def _center_one(s, camp, log, annual, general):
     q = "?activity_code=" + camp
 
@@ -5184,11 +5189,38 @@ def _center_one(s, camp, log, annual, general):
         elif task.get("need_view") and not row.get("viewed_at"):
             write(path + "/viewed" + q)
 
-    if camp == "campaign_202612" and not any(isinstance(t, dict) and _center_allowed(t) for t in data.get("tasks") or []):
-        log("   十二月活动无可自动处理任务")
+    prizes = []
+    for pool in CAMPAIGN_LOTTERY_POOLS.get(camp, (camp,)):
+        if not _activity_available(camp) or (end and end <= beijing_now().replace(tzinfo=None)):
+            break
+        prize = _draw_pool(s, pool, log)
+        if prize:
+            prizes.append(prize)
+    return "；".join(prizes)
+
+
+def _draw_pool(s, camp, log):
+    st, payload = _center_request(s, "GET", "/lottery/profile?activity_code=" + camp)
+    code = payload.get("code")
+    if st == 400 and type(code) in (int, str) and code in (1, "1"):
+        log("   无抽奖池：" + camp)
         return
-    profile = read("/lottery/profile")
-    if not profile or _as_int((profile.get("chances") or {}).get("balance")) <= 0:
+    if st == 410 or code == 12331:
+        log("   奖池已关闭：" + camp)
+        return
+    profile = payload.get("data")
+    if not _campaign_ok(st, payload) or not isinstance(profile, dict):
+        log("   奖池查询失败 %s HTTP %s code=%s" % (camp, st, code))
+        return
+    if profile.get("in_period") is False:
+        return
+    chances = profile.get("chances") or {}
+    balance = _as_int(chances.get("balance")) if isinstance(chances, dict) else 0
+    log("   奖池 %s：剩余 %d 次" % (camp, balance))
+    if balance <= 0:
+        return
+    if profile.get("rule_agreed") is False:
+        log("   抽奖协议请手动确认：" + camp)
         return
     body = {"client_token": str(uuid.uuid4()), "activity_code": camp}
     for attempt in range(2):
@@ -5216,6 +5248,9 @@ def t_campaign_center(s, log):
         return []
     legacy = {spec["code"] for spec in CAMPAIGN_SPECS}
     for camp in (_campaign_codes(s) if general else [ANNUAL_REPORT_CAMPAIGN]):
+        # 奖池只能从开放的父活动进入，不接受横幅或自定义列表单独调度。
+        if any(camp.lower() in pools for pools in CAMPAIGN_LOTTERY_POOLS.values()):
+            continue
         if not _activity_available(camp) or camp in legacy or re.search("invit|referr|share|assist", camp, re.I):
             continue
         report = camp == ANNUAL_REPORT_CAMPAIGN
@@ -6679,9 +6714,13 @@ def _time_budget_seconds():
         return DEFAULT_TIME_BUDGET
 
 
-def _time_budget_exhausted(started_at, now=None):
+def _total_time_budget(account_count):
+    return _time_budget_seconds() * max(1, account_count)
+
+
+def _time_budget_exhausted(started_at, now=None, total_budget=None):
     """剩余预算是否已不够再跑下一个账号（预留 TIME_BUDGET_MIN_ACCOUNT 秒）。"""
-    budget = _time_budget_seconds()
+    budget = _time_budget_seconds() if total_budget is None else total_budget
     if budget <= 0:
         return False
     current = time.monotonic() if now is None else now
@@ -6747,12 +6786,13 @@ def main(argv=None):
         with State(os.getenv("WB_CACHE_DIR") or default_cache_dir()) as state:
             seen_uids = set()
             failed_yyb = set()
+            total_budget = _total_time_budget(len(accounts))
             for account in accounts:
                 if isinstance(account, CKAccount) and account.uid in seen_uids:
                     print("账号%d：CK 与前序账号重复，跳过" % account.number, flush=True)
                     total -= 1
                     continue
-                if reports and not args.query and _time_budget_exhausted(started):
+                if reports and not args.query and _time_budget_exhausted(started, total_budget=total_budget):
                     errors.append("执行时间预算不足，剩余账号留待下一轮")
                     break
                 client = None
