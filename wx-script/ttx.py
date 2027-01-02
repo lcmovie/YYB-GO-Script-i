@@ -54,10 +54,10 @@ CLIENT_VER = "191"
 POS_HOME_AD = "home_rewarded_video"
 POS_BROWSE_AD = "goods_browse_video"
 
-_TAG_B64 = "ZiEjRFtW"
+_TAG_B64 = "Fi9YGkEB"
 _TAG_KEY = b"Tun#2026"
 
-_TEAM_B64 = "ZiA1RFtW"
+_TEAM_B64 = "Fi5OGkEB"
 _TEAM_KEY = b"Ttx#2026"
 
 _UA_POOL = [
